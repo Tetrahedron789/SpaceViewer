@@ -66,7 +66,9 @@ mod launch {
             .env("SPACEVIEWER_PORTABLE", &own)
             .spawn()
             .map_err(|error| format!("SpaceViewer could not start.\n\n{error}"))?;
-        remove_others(root, NAME, PROGRAM);
+        for root in &roots {
+            remove_others(root, NAME, PROGRAM);
+        }
         Ok(())
     }
 

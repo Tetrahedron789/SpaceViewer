@@ -124,8 +124,8 @@ New-Item -ItemType Directory -Force $alone | Out-Null
 $file = "$alone\My SpaceViewer.exe"
 Copy-Item (Get-ChildItem dist/*-portable.exe | Select-Object -First 1).FullName $file
 $unpacked = "$env:SPACEVIEWER_DATA\portable"
-New-Item -ItemType Directory -Force "$unpacked\0.9.0-old" | Out-Null
-Set-Content "$unpacked\0.9.0-old\SpaceViewer.exe" 'an older version'
+New-Item -ItemType Directory -Force "$unpacked\0.9.0-0123456789abcdef" | Out-Null
+Set-Content "$unpacked\0.9.0-0123456789abcdef\SpaceViewer.exe" 'an older version'
 foreach ($attempt in 'first', 'second') {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     Start-Process $file "`"$env:SystemRoot\Fonts.`""
@@ -136,8 +136,8 @@ foreach ($attempt in 'first', 'second') {
     if (Get-Process 'My SpaceViewer' -ErrorAction SilentlyContinue | Where-Object { -not $_.WaitForExit(5000) }) { throw 'the single file keeps running' }
     Close-App $app
 }
-if (Test-Path "$unpacked\0.9.0-old") { throw 'an older version was left behind' }
-if ((Get-ChildItem $unpacked).Count -ne 1) { throw 'more than one version is unpacked' }
+if (Test-Path "$unpacked\0.9.0-0123456789abcdef") { throw 'an older version was left behind' }
+if (@(Get-ChildItem $unpacked).Count -ne 1) { throw 'more than one version is unpacked' }
 if (-not (Test-Path "$unpacked\*\licenses\WindowsAppSDK-LICENSE.txt")) { throw 'the licences are missing' }
 Test-Update $file "$unpacked\*\SpaceViewer.exe" 'portable'
 # Where it cannot unpack to the usual place, it does so beside itself.

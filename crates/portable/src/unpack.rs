@@ -112,10 +112,15 @@ fn decompress(data: &[u8], size: usize) -> io::Result<Vec<u8>> {
     Ok(contents)
 }
 
-/// Removes other versions from the folder that holds one folder for each, unless they run.
+/// Removes other versions from the folder that holds one folder for each, unless they run, and
+/// that folder too if nothing is left in it.
 pub fn remove_others(root: &Path, keep: &str, program: &str) {
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        if entry.file_name() == keep || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let is_other = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name != keep && is_version(name));
+        if !is_other || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         // Windows lets nobody write to a program that runs.
@@ -128,6 +133,20 @@ pub fn remove_others(root: &Path, keep: &str, program: &str) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+    // Fails if it is not empty.
+    let _ = fs::remove_dir(root);
+}
+
+/// Whether a folder has a name like `1.2.3-0123456789abcdef`. Others are not ours to delete.
+fn is_version(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(version, id)| {
+        version.split('.').count() == 3
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+            && id.len() == 16
+            && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 #[cfg(test)]
@@ -177,24 +196,36 @@ mod tests {
         assert!(!root.join("3").exists());
 
         // An older version goes, unless it runs.
-        for name in ["0", "1"] {
+        let (current, old, used) = (
+            "1.2.0-0123456789abcdef",
+            "1.0.0-0123456789abcdef",
+            "1.10.0-0123456789abcdef",
+        );
+        fs::rename(&folder, root.join(current)).unwrap();
+        for name in [old, used, "photos"] {
             payload.unpack(&root.join(name)).unwrap();
         }
         let system = std::env::var("SystemRoot").unwrap();
-        let running = root.join("1").join("App.exe");
+        let running = root.join(used).join("App.exe");
         fs::copy(format!(r"{system}\System32\ping.exe"), &running).unwrap();
         let mut process = std::process::Command::new(&running)
             .args(["-n", "60", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        remove_others(&root, "2", "App.exe");
-        let still_there = root.join("1").join(r"a\b\c").exists() && running.exists();
+        remove_others(&root, current, "App.exe");
+        let still_there = root.join(used).join(r"a\b\c").exists() && running.exists();
         process.kill().unwrap();
         process.wait().unwrap();
         assert!(still_there);
-        assert!(!root.join("0").exists());
-        assert!(payload.is_in(&folder));
+        assert!(!root.join(old).exists());
+        assert!(payload.is_in(&root.join(current)));
+        assert!(payload.is_in(&root.join("photos")));
+
+        // Nothing stays behind where only other versions were.
+        fs::remove_dir_all(root.join("photos")).unwrap();
+        remove_others(&root, "", "App.exe");
+        assert!(!root.exists());
         fs::remove_dir_all(&base).unwrap();
     }
 
