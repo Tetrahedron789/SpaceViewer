@@ -1,25 +1,89 @@
 name: CI
+
 on:
   push:
+    branches: [main, "claude/**"]
+    tags: ["v*"]
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   windows:
     runs-on: windows-2025
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release
-      - shell: pwsh
-        run: |
-          $p = Start-Process target/release/spaceviewer.exe -PassThru
-          Start-Sleep 12
-          "exited: $($p.HasExited) code: $($p.ExitCode) title: $((Get-Process -Id $p.Id).MainWindowTitle)"
-          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object Drawing.Bitmap $b.Width,$b.Height
-          [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0,0,0,0,$bmp.Size)
-          $bmp.Save("$pwd/shot.png")
-          "$($b.Width)x$($b.Height)"
-          (Get-ChildItem target/release -Recurse -File | ? FullName -notmatch 'deps|build|incremental|fingerprint' | Measure-Object Length -Sum).Sum/1MB
-          Get-ChildItem target/release | Format-Table Name,Length
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: cargo build --release --locked
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cargo test --release --workspace --all-features --locked -- --nocapture
+      - name: Drive the application
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: tests/ui/smoke.ps1 -Exe target/release/spaceviewer.exe -Out shots
       - uses: actions/upload-artifact@v4
-        with: { name: shots, path: shot.png }
+        if: always()
+        with:
+          name: shots
+          path: shots
+          if-no-files-found: ignore
+
+  package:
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-pc-windows-msvc
+        if: matrix.arch == 'arm64'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+      - name: Package
+        shell: pwsh
+        run: packaging/package.ps1 -Arch ${{ matrix.arch }}
+      - name: Install and remove
+        if: matrix.arch == 'x64'
+        shell: powershell
+        run: packaging/verify.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpaceViewer-${{ matrix.arch }}
+          path: dist
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SpaceViewer-*
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "SpaceViewer ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
