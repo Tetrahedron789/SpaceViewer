@@ -34,8 +34,8 @@ cleaning up stands out at once. Items too small to draw are combined into one gr
 - **Filter as you type** by name, extension, kind, size and age. Everything else is dimmed.
 - **Side pane** with the contents of the current folder, its 500 largest files, and totals for
   every file type.
-- **Clean up in place.** Open, show in File Explorer, copy the path, move to the Recycle Bin or
-  delete permanently. The picture updates without a new scan.
+- **Clean up in place.** Open, show in File Explorer, copy the path, and either move to the Recycle
+  Bin or delete permanently. The picture updates without a new scan.
 - **Careful with your files.** Permanent deletion always asks. Windows itself, whole drives and what
   the computer needs to start cannot be deleted from here.
 - **Honest numbers.** Compressed, sparse and online-only files count with the space they really
@@ -54,12 +54,17 @@ Get the [latest release](https://github.com/Tetrahedron789/SpaceViewer/releases/
 
 | Your PC | Installer | Portable |
 |---|---|---|
-| Most PCs (Intel, AMD) | `SpaceViewer-…-x64-setup.exe` | `SpaceViewer-…-x64-portable.zip` |
-| Windows on Arm | `SpaceViewer-…-arm64-setup.exe` | `SpaceViewer-…-arm64-portable.zip` |
+| Most PCs (Intel, AMD) | `SpaceViewer-…-x64-setup.exe` | `SpaceViewer-…-x64-portable.exe` |
+| Windows on Arm | `SpaceViewer-…-arm64-setup.exe` | `SpaceViewer-…-arm64-portable.exe` |
 
 The **installer** works without administrator rights, for you alone, or for everyone on the PC if you
 choose so. It can add "Open in SpaceViewer" to the right-click menu of folders and drives. The
-**portable** version runs from any folder: extract the whole zip and start `SpaceViewer.exe`.
+**portable** version is a single file that runs from any folder without being installed.
+
+On its first start, the portable version unpacks itself to `%LOCALAPPDATA%\SpaceViewer\portable`, because
+Windows can only load the interface from there. This takes a few seconds and about 65 MB. If there is
+no room, it uses a folder `SpaceViewer files` beside itself. To remove SpaceViewer, delete the file and
+that folder.
 
 Windows 10 version 1809 or later is required. Nothing else needs to be installed.
 
@@ -71,8 +76,9 @@ Windows 10 version 1809 or later is required. Nothing else needs to be installed
 
 Once a day, SpaceViewer looks for a new version and shows a notice when there is one. **Update** then
 downloads the installer, compares it with the checksum in the release, installs it and opens
-SpaceViewer again. Nothing is downloaded or installed until you press it. With the portable version,
-the button opens the download page instead.
+SpaceViewer again; the portable version replaces its own file. Nothing is downloaded or installed until
+you press it, and until then, SpaceViewer looks again at every start. If it was installed for everyone
+on the PC, Windows asks for an administrator's approval; if that is declined, nothing changes.
 
 Under **Settings**, you can turn the daily check off or check right away. Versions before 1.1.0 cannot
 update themselves; install the latest version over them once.
@@ -161,7 +167,8 @@ cargo test --workspace --all-features
 |---|---|
 | `crates/core` | Scan engines, tree model, treemap layout, filter and statistics. Builds and tests on any OS. |
 | `crates/app` | The WinUI application and everything that calls Windows. |
-| `packaging` | `package.ps1` builds the zip and the installer, using [Inno Setup 6](https://jrsoftware.org/isinfo.php). |
+| `crates/portable` | The portable version: holds the packed application, unpacks it and starts it. |
+| `packaging` | `package.ps1` builds the portable file and the installer, using [Inno Setup 6](https://jrsoftware.org/isinfo.php). |
 | `tests/ui` | `smoke.ps1` drives the built application. It takes over mouse and keyboard while it runs. |
 
 The interface uses `windows-reactor` from a fixed commit of Microsoft's

@@ -303,10 +303,13 @@ impl SpaceViewer {
             ),
             Update::Available(release) if !self.update_dismissed => Some(
                 bar.title(format!("SpaceViewer {} is available", release.version))
-                    .message(if release.setup.is_some() {
-                        "SpaceViewer closes, installs the update and opens again."
-                    } else {
-                        "Download it and replace this copy."
+                    .message(match &release.setup {
+                        Some(setup) if setup.needs_approval() => {
+                            "SpaceViewer closes, asks for an administrator's approval, installs \
+                             the update and opens again."
+                        }
+                        Some(_) => "SpaceViewer closes, installs the update and opens again.",
+                        None => "Download it and replace this copy.",
                     })
                     .is_closable(true)
                     .on_closed(context.callback(|()| Message::DismissUpdate))
@@ -1063,6 +1066,17 @@ impl SpaceViewer {
                 ),
             ),
             keyed("about", self.about(context)),
+            keyed(
+                "licenses",
+                setting(
+                    "Licences",
+                    "MIT licence, with components of Microsoft and others under their own terms",
+                    Button::new()
+                        .automation_id("licenses")
+                        .on_click(context.callback(|()| Message::ShowLicenses))
+                        .content("Show"),
+                ),
+            ),
         ])
     }
 
@@ -1113,7 +1127,7 @@ impl SpaceViewer {
     }
 }
 
-/// A copy that was not installed can only be replaced by hand.
+/// A copy that is neither installed nor portable can only be replaced by hand.
 fn update_label(installed: bool) -> &'static str {
     if installed {
         "Update"

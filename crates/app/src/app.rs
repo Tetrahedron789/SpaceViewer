@@ -95,6 +95,7 @@ pub enum Message {
     /// Whether the user asked for the check, and its result.
     UpdatesChecked(bool, Result<Option<update::Release>, String>),
     DismissUpdate,
+    ShowLicenses,
     InstallUpdate,
     UpdateDownloaded(Result<Box<update::Installer>, String>),
     TogglePane,
@@ -128,6 +129,8 @@ pub struct SpaceViewer {
     pub(crate) busy: Option<String>,
     pub(crate) doomed: Option<Doomed>,
     pub(crate) update: Update,
+    /// A downloaded update, which waits until nothing else is going on.
+    installer: Option<update::Installer>,
     /// Whether to leave the user alone with an available update until they ask.
     pub(crate) update_dismissed: bool,
     pub(crate) show_settings: bool,
@@ -199,6 +202,7 @@ impl Component for SpaceViewer {
             busy: None,
             doomed: None,
             update: Update::default(),
+            installer: None,
             update_dismissed: false,
             show_settings: false,
             gist_of: None,
@@ -228,6 +232,7 @@ impl Component for SpaceViewer {
             Message::Ready => {
                 _ = context.run_window(|window| {
                     process::set_window_icon(window.as_raw() as isize);
+                    process::set_window_program(window.as_raw() as isize);
                     Message::Tick
                 });
                 if let Some(path) = &context.input().initial {
@@ -381,6 +386,7 @@ impl Component for SpaceViewer {
                 {
                     self.dispose(doomed, context);
                 }
+                self.finish_update(context);
             }
             Message::Copy(path, owner) => {
                 if let Err(error) = shell::copy_text(&path, owner) {
@@ -399,8 +405,14 @@ impl Component for SpaceViewer {
                     Message::Disposed(doomed, disposed)
                 });
             }
-            Message::Disposed(doomed, disposed) => self.disposed(*doomed, disposed, context),
-            Message::DismissNotice => self.notice = None,
+            Message::Disposed(doomed, disposed) => {
+                self.disposed(*doomed, disposed, context);
+                self.finish_update(context);
+            }
+            Message::DismissNotice => {
+                self.notice = None;
+                self.finish_update(context);
+            }
             Message::NoticeAction => {
                 if let Some(NoticeAction::Elevate) =
                     self.notice.as_ref().and_then(|notice| notice.action)
@@ -430,6 +442,7 @@ impl Component for SpaceViewer {
                     Ok(path) => self.inform("Export finished", path),
                     Err(error) => self.fail("The export failed", error),
                 }
+                self.finish_update(context);
             }
             Message::ToggleSettings => self.show_settings = !self.show_settings,
             Message::Escape => {
@@ -515,7 +528,8 @@ impl Component for SpaceViewer {
             }
             Message::CheckUpdates => self.check_updates(true, true, context),
             Message::UpdatesChecked(asked, result) => {
-                if result.is_ok() {
+                // Until an update is installed, every start offers it again.
+                if matches!(result, Ok(None)) {
                     self.settings.last_check = process::now();
                     self.save_soon(context);
                 }
@@ -529,8 +543,22 @@ impl Component for SpaceViewer {
                 };
             }
             Message::DismissUpdate => self.update_dismissed = true,
+            Message::ShowLicenses => {
+                let folder = std::env::current_exe()
+                    .ok()
+                    .and_then(|program| Some(program.parent()?.join("licenses")));
+                if let Some(folder) = folder
+                    && let Err(error) = shell::open(&folder.to_string_lossy())
+                {
+                    self.fail("The licences could not be shown", error);
+                }
+            }
             Message::InstallUpdate => self.install_update(context),
-            Message::UpdateDownloaded(result) => self.update_downloaded(result, context),
+            Message::UpdateDownloaded(Ok(installer)) => {
+                self.installer = Some(*installer);
+                self.finish_update(context);
+            }
+            Message::UpdateDownloaded(Err(error)) => self.update_failed(error),
             Message::TogglePane => {
                 self.settings.show_pane = !self.settings.show_pane;
                 self.save_soon(context);
@@ -1285,35 +1313,48 @@ impl SpaceViewer {
             return;
         };
         self.update = Update::Downloading(release.clone());
+        self.notice = None;
         context.spawn_background(move |_| {
             Message::UpdateDownloaded(update::download(&setup).map(Box::new))
         });
     }
 
-    fn update_downloaded(
-        &mut self,
-        result: Result<Box<update::Installer>, String>,
-        context: &ComponentContext<Self>,
-    ) {
+    fn update_failed(&mut self, error: String) {
         if let Update::Downloading(release) = &self.update {
             self.update = Update::Available(release.clone());
         }
-        let ready = result.and_then(|installer| {
-            self.save_now().map_err(|error| error.to_string())?;
-            Ok(installer)
-        });
-        match ready {
-            Ok(installer) => {
-                update::install_at_exit(*installer);
-                _ = context.close_window();
-            }
-            Err(error) => self.fail("The update could not be installed", error),
+        self.fail("The update could not be installed", error);
+    }
+
+    /// Closes the window to install a downloaded update, but not while something runs in it, and
+    /// not before the user has seen what went wrong.
+    fn finish_update(&mut self, context: &ComponentContext<Self>) {
+        let failed = self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.severity == InfoBarSeverity::Error);
+        if self.busy.is_some() || self.doomed.is_some() || failed {
+            return;
         }
+        let Some(installer) = self.installer.take() else {
+            return;
+        };
+        if let Err(error) = self.save_now() {
+            return self.update_failed(error.to_string());
+        }
+        update::install_at_exit(installer);
+        _ = context.close_window();
     }
 
     fn elevate(&mut self, context: &ComponentContext<Self>) {
         if self.busy.is_some() {
             return;
+        }
+        if matches!(self.update, Update::Downloading(_)) {
+            return self.inform(
+                "SpaceViewer is being updated",
+                "It opens again by itself. You can restart it as administrator after that.",
+            );
         }
         // Drive letters of network shares do not exist for the administrator.
         let document = self.document.as_ref().filter(|document| !document.remote);
