@@ -362,8 +362,22 @@ fn details(input: &PaneInput) -> Option<View> {
         buttons.push(act(Action::Open, "detail-open", "Open"));
     }
     buttons.push(act(Action::Reveal, "detail-reveal", "Show in Explorer"));
+    let row = |buttons: Vec<View>| {
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+            .children(buttons)
+    };
+    let mut rows = vec![row(buttons).into()];
     if node != NodeId::ROOT {
-        buttons.push(act(Action::Recycle, "detail-recycle", "Recycle"));
+        rows.push(
+            row(vec![
+                act(Action::Recycle, "detail-recycle", "Recycle"),
+                act(Action::Delete, "detail-delete", "Delete permanently"),
+            ])
+            .into(),
+        );
     }
     let mut facts = vec![
         describe_kind(&tree, node),
@@ -380,6 +394,7 @@ fn details(input: &PaneInput) -> Option<View> {
         Border::new()
             .grid_row(2)
             .automation_id("details")
+            .automation_name("Details")
             .border_brush(ThemeBrush::CardStroke)
             .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
             .padding(14.0)
@@ -394,11 +409,7 @@ fn details(input: &PaneInput) -> Option<View> {
                         .text_wrapping(TextWrapping::Wrap)
                         .max_lines(3),
                     faint(facts.join("\n")),
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8.0)
-                        .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
-                        .children(buttons),
+                    StackPanel::new().children(rows),
                 )),
             )
             .into(),

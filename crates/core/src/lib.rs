@@ -12,6 +12,7 @@ pub mod search;
 pub mod settings;
 pub mod stats;
 pub mod tree;
+pub mod update;
 pub mod walk;
 
 pub use tree::{NodeId, SizeMetric, Tree};

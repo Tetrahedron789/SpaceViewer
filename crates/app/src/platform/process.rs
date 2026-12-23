@@ -1,6 +1,9 @@
 //! Questions about, and actions on, this process and its windows.
 
 use super::shell::{self, Launch};
+use std::mem::ManuallyDrop;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Security::{
@@ -8,15 +11,47 @@ use windows::Win32::Security::{
     SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
 };
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+    PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+};
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MessageBoxW,
     SM_CXICON, SM_CXSMICON, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SendMessageW, SystemParametersInfoW, WM_SETICON,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
+use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR, Result, w};
+
+static PORTABLE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Takes note of the single file (`crates/portable`) that started this program, if one did.
+///
+/// Call this before there are other threads.
+pub fn adopt_portable() {
+    const VARIABLE: &str = "SPACEVIEWER_PORTABLE";
+    if let Some(path) = std::env::var_os(VARIABLE) {
+        // Programs started from here must not take themselves for that file.
+        // SAFETY: There are no other threads yet.
+        unsafe { std::env::remove_var(VARIABLE) };
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            let _ = PORTABLE.set(path);
+        }
+    }
+}
+
+/// The single file that the user keeps, if this program came out of one.
+pub fn portable() -> Option<&'static Path> {
+    PORTABLE.get().map(PathBuf::as_path)
+}
 
 /// Access token of this process.
 struct Token(HANDLE);
@@ -37,10 +72,15 @@ impl Drop for Token {
     }
 }
 
-/// Lets the installer see that the application is running (`AppMutex` in `installer.iss`).
-pub fn announce() {
-    // SAFETY: The name is a constant. The handle stays open until the process ends.
-    let _ = unsafe { CreateMutexW(None, false, w!("SpaceViewer-6F0C7C1E")) };
+/// Lets the installer see that the application is running (`AppMutex` in `installer.iss`), as long
+/// as the result is kept.
+pub fn announce() -> Option<Owned<HANDLE>> {
+    // SAFETY: The name is a constant, and nothing else closes the new handle.
+    unsafe {
+        CreateMutexW(None, false, w!("SpaceViewer-6F0C7C1E"))
+            .ok()
+            .map(|handle| Owned::new(handle))
+    }
 }
 
 pub fn is_elevated() -> bool {
@@ -84,7 +124,10 @@ pub(super) fn enable_backup_privilege() -> Result<()> {
 ///
 /// `Ok(false)` means that the user declined.
 pub fn relaunch_elevated(path: Option<&str>) -> std::result::Result<bool, String> {
-    let program = std::env::current_exe().map_err(|error| super::describe_io(&error))?;
+    let program = match portable() {
+        Some(program) => program.to_owned(),
+        None => std::env::current_exe().map_err(|error| super::describe_io(&error))?,
+    };
     let arguments = path.map(quote).unwrap_or_default();
     shell::launch(&Launch {
         verb: Some("runas"),
@@ -135,6 +178,51 @@ pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// Has the taskbar pin the file that the user keeps, not what it unpacked, which the next version
+/// replaces.
+pub fn set_window_program(hwnd: isize) {
+    let Some(program) = portable() else {
+        return;
+    };
+    let program = program.to_string_lossy();
+    let set = || -> Result<()> {
+        // SAFETY: Windows validates the window handle.
+        let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(HWND(hwnd as *mut _)) }?;
+        for (key, text) in [
+            (PKEY_AppUserModel_RelaunchCommand, quote(&program)),
+            (
+                PKEY_AppUserModel_RelaunchDisplayNameResource,
+                "SpaceViewer".into(),
+            ),
+            (
+                PKEY_AppUserModel_RelaunchIconResource,
+                format!("{program},-1"),
+            ),
+            // The others only count once there is an id.
+            (PKEY_AppUserModel_ID, "SpaceViewer.Portable".into()),
+        ] {
+            let text = HSTRING::from(text);
+            let value = PROPVARIANT {
+                Anonymous: PROPVARIANT_0 {
+                    Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                        vt: VT_LPWSTR,
+                        Anonymous: PROPVARIANT_0_0_0 {
+                            pwszVal: PWSTR(text.as_ptr().cast_mut()),
+                        },
+                        ..Default::default()
+                    }),
+                },
+            };
+            // SAFETY: The store copies the text, which outlives the call and is not changed.
+            unsafe { store.SetValue(&key, &value) }?;
+        }
+        // SAFETY: No arguments.
+        unsafe { store.Commit() }
+    };
+    // Without this, everything works except for pinning.
+    let _ = set();
 }
 
 /// Gives a window the icon of this program, if it has one.

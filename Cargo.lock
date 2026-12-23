@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "spaceviewer"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "spaceviewer-core",
  "windows",
@@ -122,10 +122,18 @@ dependencies = [
 
 [[package]]
 name = "spaceviewer-core"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "spaceviewer-portable"
+version = "1.1.0"
+dependencies = [
+ "windows",
+ "winresource",
 ]
 
 [[package]]

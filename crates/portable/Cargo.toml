@@ -1,0 +1,25 @@
+[package]
+name = "spaceviewer-portable"
+description = "SpaceViewer as a single file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows = { git = "https://github.com/microsoft/windows-rs", rev = "bd17af2c3521fb5dab3110f06cc1e23cfa9845af", features = [
+    "Win32_Foundation",
+    "Win32_Storage_Compression",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+windows = { git = "https://github.com/microsoft/windows-rs", rev = "bd17af2c3521fb5dab3110f06cc1e23cfa9845af", features = ["Win32_Storage_Compression"] }
+winresource = "0.1"
+
+[lints]
+workspace = true

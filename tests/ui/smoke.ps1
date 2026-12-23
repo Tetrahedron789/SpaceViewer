@@ -147,10 +147,28 @@ foreach ($name in $plan.Keys) {
 (Get-Item (Join-Path $root 'Videos\Wedding.mkv')).LastWriteTime = '2021-06-01'
 $env:SPACEVIEWER_DATA = Join-Path $env:RUNNER_TEMP 'spaceviewer-data'
 if (Test-Path $env:SPACEVIEWER_DATA) { Remove-Item -Recurse -Force $env:SPACEVIEWER_DATA }
+# A notice about a new version would move everything else.
+New-Item -ItemType Directory $env:SPACEVIEWER_DATA | Out-Null
+Set-Content (Join-Path $env:SPACEVIEWER_DATA 'settings.json') '{"check_updates":false}' -Encoding ascii
+# What the latest release offers, or nothing while its files are being made.
+$published = ''
+for ($i = 1; $i -le 4; $i++) {
+    try {
+        $answer = Invoke-WebRequest 'https://github.com/Tetrahedron789/SpaceViewer/releases/latest/download/SHA256SUMS.txt' -UseBasicParsing
+        $published = if ($answer.Content -is [byte[]]) { [Text.Encoding]::ASCII.GetString($answer.Content) } else { $answer.Content }
+        break
+    } catch {
+        if ([int]$_.Exception.Response.StatusCode -eq 404) { Write-Host 'the latest release has no files yet'; break }
+        if ($i -eq 4) { throw }
+        Start-Sleep -Seconds 5
+    }
+}
 
 try {
     # ---- home -----------------------------------------------------------------------------------
+    $env:SPACEVIEWER_PRETEND_VERSION = '1.0.0'
     Start-App ''
+    $env:SPACEVIEWER_PRETEND_VERSION = $null
     Check 'home page appears' ([bool](Find 'home-heading' 20))
     Check 'the system drive is listed' ([bool](Find 'drive-C' 15))
     Start-Sleep -Milliseconds 700
@@ -158,6 +176,15 @@ try {
     Click (Find 'settings')
     Check 'settings open' ([bool](Find 'theme'))
     Shot 'settings'
+    Check 'nothing looks for updates when that is off' (-not (Find 'notice-update' 1))
+    Click (Find 'check-updates')
+    if ($published) {
+        $offer = Find 'notice-update' 45
+        Check "a new version is offered ($($offer.Current.Name))" ($offer -and $offer.Current.Name -eq 'Open download page')
+    } else {
+        Check 'an unfinished release is not offered' ([bool](Wait-Until { (Find 'check-updates').Current.HelpText -like 'Version * is being published*' } 45))
+    }
+    Shot 'update'
     Keys '{ESC}'
     Check 'Escape closes settings' (Gone 'theme')
     Stop-App
@@ -255,13 +282,30 @@ try {
     Check 'the file is recycled' ([bool](Wait-Until { -not (Test-Path (Join-Path $root 'Machine.vhdx')) } 20))
     Check 'the totals follow' ([bool](Wait-Until { (Text 'status-item') -like '1.4* GB in 18 files*' } 10))
     Shot 'after-recycle'
+    Click (Wait-Until { 0..8 | ForEach-Object { Find "row-$_" 1 } | Where-Object { $_.Current.Name -like 'Documents*' } | Select-Object -First 1 })
+    Click (Wait-Until { 0..8 | ForEach-Object { Find "row-$_" 1 } | Where-Object { $_.Current.Name -like 'Documents*' } | Select-Object -First 1 })
+    Click (Wait-Until { 0..8 | ForEach-Object { Find "row-$_" 1 } | Where-Object { $_.Current.Name -like 'Notes.txt*' } | Select-Object -First 1 })
+    $pane = Find 'details'
+    Check 'both ways to delete fit into the side pane' ($pane -and (Find 'detail-delete').Current.BoundingRectangle.Right -lt $pane.Current.BoundingRectangle.Right)
+    foreach ($button in 'CloseButton', 'PrimaryButton') {
+        Click (Find 'detail-delete')
+        Start-Sleep -Milliseconds 700
+        if ($button -eq 'CloseButton') { Shot 'confirm-permanent' }
+        Click (Find $button 5)
+        Start-Sleep -Milliseconds 500
+        if ($button -eq 'CloseButton') { Check 'Cancel keeps the file from permanent deletion' (Test-Path (Join-Path $root 'Documents\Notes.txt')) }
+    }
+    Check 'the file is deleted' ([bool](Wait-Until { -not (Test-Path (Join-Path $root 'Documents\Notes.txt')) } 20))
+    $bin = (New-Object -ComObject Shell.Application).Namespace(10).Items() | ForEach-Object { $_.Name }
+    Check "only the recycled file is in the Recycle Bin ($bin)" (($bin -like 'Machine*') -and -not ($bin -like 'Notes*'))
+    Click (Find 'back')
 
     # Rescan notices outside changes.
     Remove-Item -Recurse -Force (Join-Path $root 'Projects')
     # Closing its progress window, the shell takes a moment to give the focus back.
     Check 'the window is active again' ([bool](Wait-Until { [Native]::GetForegroundWindow() -eq $script:process.MainWindowHandle } 10))
     Keys '{F5}'
-    Check 'F5 picks up outside changes' ([bool](Wait-Until { (Text 'status-item') -like '*in 14 files*' } 10))
+    Check 'F5 picks up outside changes' ([bool](Wait-Until { (Text 'status-item') -like '*in 13 files*' } 10))
 
     # A small window.
     [void][Native]::MoveWindow($script:process.MainWindowHandle, 60, 20, 660, 520, $true)

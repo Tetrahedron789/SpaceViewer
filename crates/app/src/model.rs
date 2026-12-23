@@ -2,6 +2,7 @@
 
 use crate::platform::drives::Drive;
 use crate::platform::scan::{Method, Outcome};
+use crate::platform::update::Release;
 use spaceviewer_core::category::Category;
 use spaceviewer_core::gist::Gist;
 use spaceviewer_core::search::Matches;
@@ -101,6 +102,19 @@ pub struct Notice {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NoticeAction {
     Elevate,
+}
+
+/// What is known about newer versions of this program.
+#[derive(Clone, Debug, Default)]
+pub enum Update {
+    #[default]
+    Unknown,
+    Checking,
+    /// There is none.
+    Current,
+    Available(Release),
+    Downloading(Release),
+    Failed(String),
 }
 
 #[derive(Clone, Debug)]

@@ -1,4 +1,4 @@
-# Builds the portable zip and the installer: packaging/package.ps1 -Arch x64|arm64
+# Builds the portable file and the installer: packaging/package.ps1 -Arch x64|arm64
 param([ValidateSet('x64', 'arm64')] [string] $Arch = 'x64', [string] $Out = 'dist')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
@@ -17,7 +17,7 @@ $stage = "target/package/SpaceViewer-$version-$Arch"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage, $Out | Out-Null
 Get-ChildItem $built -Force |
-    Where-Object { $_.Name -notlike '.*' -and $_.Name -notin 'deps', 'build', 'examples', 'incremental' } |
+    Where-Object { $_.Name -notlike '.*' -and $_.Name -notin 'deps', 'build', 'examples', 'incremental', 'spaceviewer-portable.exe' } |
     Where-Object { $_.Extension -notin '.d', '.pdb', '.rlib', '.lib', '.exp' } |
     Copy-Item -Destination $stage -Recurse
 Rename-Item "$stage/spaceviewer.exe" 'SpaceViewer.exe'
@@ -29,9 +29,11 @@ $terms = 'target/package/terms.txt'
     'The "licenses" folder of the installed application has the terms of all components.', ''
     Get-Content packaging/licenses/WindowsAppSDK-LICENSE.txt) | Set-Content $terms -Encoding utf8BOM
 
-$zip = "$Out/SpaceViewer-$version-$Arch-portable.zip"
-if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive $stage $zip -CompressionLevel Optimal
+$env:SPACEVIEWER_PAYLOAD = (Resolve-Path $stage).Path
+cargo build --release --locked --package spaceviewer-portable --target $target
+$env:SPACEVIEWER_PAYLOAD = $null
+if ($LASTEXITCODE) { throw 'the build of the portable file failed' }
+Copy-Item "$built/spaceviewer-portable.exe" "$Out/SpaceViewer-$version-$Arch-portable.exe"
 
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 if (-not (Test-Path $iscc)) { throw 'Inno Setup 6 is required for the installer' }

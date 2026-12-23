@@ -265,8 +265,7 @@ impl SpaceViewer {
                 .severity(InfoBarSeverity::Informational)
                 .title(busy)
                 .is_closable(false)
-        } else {
-            let notice = self.notice.as_ref()?;
+        } else if let Some(notice) = &self.notice {
             let bar = InfoBar::new()
                 .severity(notice.severity)
                 .title(&notice.title)
@@ -282,6 +281,8 @@ impl SpaceViewer {
                 ),
                 None => bar,
             }
+        } else {
+            self.update_bar(context)?
         };
         Some(
             bar.automation_id("notice")
@@ -291,6 +292,36 @@ impl SpaceViewer {
                 .margin(Thickness::new(12.0, 0.0, 12.0, 8.0))
                 .into(),
         )
+    }
+
+    fn update_bar(&self, context: &ViewContext<Self>) -> Option<InfoBar> {
+        let bar = InfoBar::new().severity(InfoBarSeverity::Informational);
+        match &self.update {
+            Update::Downloading(release) => Some(
+                bar.title(format!("Downloading SpaceViewer {}", release.version))
+                    .is_closable(false),
+            ),
+            Update::Available(release) if !self.update_dismissed => Some(
+                bar.title(format!("SpaceViewer {} is available", release.version))
+                    .message(match &release.setup {
+                        Some(setup) if setup.needs_approval() => {
+                            "SpaceViewer closes, asks for an administrator's approval, installs \
+                             the update and opens again."
+                        }
+                        Some(_) => "SpaceViewer closes, installs the update and opens again.",
+                        None => "Download it and replace this copy.",
+                    })
+                    .is_closable(true)
+                    .on_closed(context.callback(|()| Message::DismissUpdate))
+                    .action_button(
+                        Button::new()
+                            .automation_id("notice-update")
+                            .on_click(context.callback(|()| Message::InstallUpdate))
+                            .content(update_label(release.setup.is_some())),
+                    ),
+            ),
+            _ => None,
+        }
     }
 
     fn dialog(&self, context: &ViewContext<Self>) -> ContentDialog {
@@ -1021,8 +1052,87 @@ impl SpaceViewer {
                     ),
                 ),
             ),
-            keyed("about", faint(format!("SpaceViewer {}", self.version))),
+            keyed(
+                "check-updates",
+                setting(
+                    "Look for updates automatically",
+                    "Asks GitHub once a day whether there is a new version",
+                    switch(
+                        "auto-update",
+                        "Look for updates automatically",
+                        settings.check_updates,
+                        context.callback(Message::SetCheckUpdates),
+                    ),
+                ),
+            ),
+            keyed("about", self.about(context)),
+            keyed(
+                "licenses",
+                setting(
+                    "Licences",
+                    "MIT licence, with components of Microsoft and others under their own terms",
+                    Button::new()
+                        .automation_id("licenses")
+                        .on_click(context.callback(|()| Message::ShowLicenses))
+                        .content("Show"),
+                ),
+            ),
         ])
+    }
+
+    /// The version of this program, and what is known about newer ones.
+    fn about(&self, context: &ViewContext<Self>) -> View {
+        let (status, label, message) = match &self.update {
+            Update::Unknown => (String::new(), "Check for updates", Message::CheckUpdates),
+            Update::Checking => (
+                "Checking...".into(),
+                "Check for updates",
+                Message::CheckUpdates,
+            ),
+            Update::Current => (
+                "This is the latest version".into(),
+                "Check for updates",
+                Message::CheckUpdates,
+            ),
+            Update::Failed(error) => (error.clone(), "Try again", Message::CheckUpdates),
+            Update::Available(release) => (
+                format!("Version {} is available", release.version),
+                update_label(release.setup.is_some()),
+                Message::InstallUpdate,
+            ),
+            Update::Downloading(release) => (
+                format!("Downloading version {}", release.version),
+                "Update",
+                Message::InstallUpdate,
+            ),
+        };
+        let idle = !matches!(self.update, Update::Checking | Update::Downloading(_));
+        let install = matches!(message, Message::InstallUpdate);
+        setting(
+            &format!("SpaceViewer {}", self.version),
+            &status,
+            Button::new()
+                .automation_id("check-updates")
+                .automation_help_text(&status)
+                .is_enabled(idle)
+                .on_click(context.callback(move |()| {
+                    if install {
+                        Message::InstallUpdate
+                    } else {
+                        Message::CheckUpdates
+                    }
+                }))
+                .content(label),
+        )
+    }
+}
+
+/// A copy that is neither installed nor portable can only be replaced by hand.
+fn update_label(installed: bool) -> &'static str {
+    if installed {
+        "Update"
+    } else {
+        "Open download page"
     }
 }
 
