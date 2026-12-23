@@ -108,6 +108,12 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum SpaceViewer-* > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "SpaceViewer ${GITHUB_REF_NAME#v}" --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
+      # The release exists already when its tag was made on the releases page.
+      - run: |
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --title "SpaceViewer ${TAG#v}" --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
+          gh release upload "$TAG" dist/* --clobber
         env:
+          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
