@@ -58,7 +58,7 @@ Settings are stored in `%LOCALAPPDATA%\SpaceViewer\settings.json`.
 
 ## Build
 
-You need Windows, Rust 1.95 or later, and the Visual Studio C++ build tools with a Windows SDK.
+You need Windows, Rust (rustup picks the right version), and the Visual Studio C++ build tools with a Windows SDK.
 The build downloads the Windows App SDK runtime from NuGet.
 
 ```

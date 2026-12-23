@@ -164,20 +164,30 @@ impl Layout {
         self.innermost(|cell| cell.shows_node() && ancestry.binary_search(&cell.node).is_ok())
     }
 
-    /// Best spatial neighbour among cells sharing the same parent cell, for arrow keys.
+    /// Best spatial neighbour for arrow keys: a cell beside `from` in the same parent cell, else
+    /// beside one of the enclosing cells, else anything in that direction in the same parent.
     pub fn neighbor(&self, from: usize, direction: Direction) -> Option<usize> {
-        let origin = self.cells.get(from)?.rect;
-        let parent = (0..from)
+        self.cells.get(from)?;
+        std::iter::successors(Some(from), |&index| self.parent(index))
+            .find_map(|index| self.sibling_toward(index, direction, true))
+            .or_else(|| self.sibling_toward(from, direction, false))
+    }
+
+    fn parent(&self, index: usize) -> Option<usize> {
+        (0..index)
             .rev()
-            .find(|&index| self.cells[index].end as usize > from);
-        let siblings = match parent {
+            .find(|&parent| self.cells[parent].end as usize > index)
+    }
+
+    fn sibling_toward(&self, from: usize, direction: Direction, beside: bool) -> Option<usize> {
+        let origin = self.cells[from].rect;
+        let siblings = match self.parent(from) {
             Some(parent) => parent + 1..self.cells[parent].end as usize,
             None => 0..self.cells.len(),
         };
 
         struct Candidate {
             index: usize,
-            beside: bool,
             distance: f32,
             offset: f32,
         }
@@ -201,19 +211,17 @@ impl Layout {
                     }
                 };
                 let aside = from_side.0.max(to_side.0) - from_side.1.min(to_side.1);
-                candidates.push(Candidate {
-                    index,
-                    beside: aside < 0.0,
-                    distance: ahead.hypot(aside.max(0.0)),
-                    offset: ((from_side.0 + from_side.1) - (to_side.0 + to_side.1)).abs(),
-                });
+                if aside < 0.0 || !beside {
+                    candidates.push(Candidate {
+                        index,
+                        distance: ahead.hypot(aside.max(0.0)),
+                        offset: ((from_side.0 + from_side.1) - (to_side.0 + to_side.1)).abs(),
+                    });
+                }
             }
             index = self.next_sibling(index);
         }
 
-        if candidates.iter().any(|candidate| candidate.beside) {
-            candidates.retain(|candidate| candidate.beside);
-        }
         // Cells along a shared edge are equally near up to rounding; prefer the best aligned one.
         let nearest = candidates
             .iter()
@@ -1075,7 +1083,13 @@ mod tests {
         assert_eq!(layout.neighbor(2, Left), Some(1));
         assert_eq!(layout.neighbor(2, Down), Some(3));
         assert_eq!(layout.neighbor(3, Up), Some(2));
-        assert_eq!(layout.neighbor(3, Down), None, "never leaves the folder");
+        assert_eq!(layout.neighbor(3, Down), Some(4), "leaves the folder");
+        assert_eq!(
+            layout.neighbor(3, Right),
+            Some(5),
+            "a neighbour of the folder"
+        );
+        assert_eq!(layout.neighbor(1, Left), None);
         assert_eq!(layout.neighbor(0, Down), Some(4));
         assert_eq!(layout.neighbor(0, Right), Some(5));
         assert_eq!(

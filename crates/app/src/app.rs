@@ -59,7 +59,8 @@ pub enum Message {
     Vetted(Box<Doomed>, Option<&'static str>),
     ConfirmClosed(ContentDialogResult),
     Dispose(Box<Doomed>, isize),
-    Disposed(Box<Doomed>, Result<shell::Disposed, String>),
+    /// Says as well whether the item is gone, which can be the case even after an error.
+    Disposed(Box<Doomed>, Result<shell::Disposed, String>, bool),
     DismissNotice,
     NoticeAction,
     Elevate,
@@ -341,10 +342,13 @@ impl Component for SpaceViewer {
                         shell::Disposal::Recycle
                     };
                     let result = shell::dispose(&doomed.path, how, owner);
-                    Message::Disposed(doomed, result)
+                    let gone = shell::is_missing(&doomed.path);
+                    Message::Disposed(doomed, result, gone)
                 });
             }
-            Message::Disposed(doomed, result) => self.disposed(*doomed, result, context),
+            Message::Disposed(doomed, result, gone) => {
+                self.disposed(*doomed, result, gone, context);
+            }
             Message::DismissNotice => self.notice = None,
             Message::NoticeAction => {
                 if let Some(NoticeAction::Elevate) =
@@ -888,16 +892,17 @@ impl SpaceViewer {
             context.spawn_background(move |_| Message::Usage(id, drives::usage(&path)));
         }
         let tree = Arc::clone(&document.tree);
-        let remap = write(&tree).compact();
-        if let Some(remap) = remap {
-            self.renumber(&remap);
-        }
         {
+            // Finds the closest enclosing folder that is left, so it needs the old numbers.
             let tree = read(&tree);
             self.history.prune(&tree);
             if self.selected.is_some_and(|node| tree.is_removed(node)) {
                 self.selected = None;
             }
+        }
+        let remap = write(&tree).compact();
+        if let Some(remap) = remap {
+            self.renumber(&remap);
         }
         self.hover = None;
         self.map.set_selected(self.selected);
@@ -1030,6 +1035,7 @@ impl SpaceViewer {
         &mut self,
         doomed: Doomed,
         result: Result<shell::Disposed, String>,
+        gone: bool,
         context: &ComponentContext<Self>,
     ) {
         self.busy = None;
@@ -1038,32 +1044,35 @@ impl SpaceViewer {
             .document
             .as_ref()
             .and_then(|document| read(&document.tree).find(&doomed.path));
-        match result {
-            Ok(shell::Disposed::Done) => {
-                if self.job.is_some() {
-                    self.gone.push(doomed.path);
-                }
-                let (Some(node), Some(document)) = (node, &self.document) else {
-                    return;
-                };
-                // Recycled files still occupy the drive, so show where they went.
-                let recycled = document.volume.is_some() && !doomed.permanent;
+        // The button that had it is gone along with the selection.
+        self.map.focus();
+        let recycled = matches!(result, Ok(shell::Disposed::Done)) && !doomed.permanent;
+        if gone {
+            if self.job.is_some() {
+                self.gone.push(doomed.path);
+            }
+            if let (Some(node), Some(document)) = (node, &self.document) {
+                let whole_drive = document.volume.is_some();
                 write(&document.tree).remove(node);
                 self.edited(context);
-                if recycled {
+                // Recycled files still occupy the drive, so show where they went.
+                if recycled && whole_drive {
                     self.scan_bin(context);
                 }
             }
-            Ok(shell::Disposed::Cancelled) => {}
-            Err(error) => {
-                // Part of a folder may be gone.
-                if let (Some(node), Some(document)) = (node, &self.document)
-                    && read(&document.tree).is_dir(node)
-                {
-                    self.rescan(node, context);
-                }
-                self.fail(&format!("{} was not deleted", doomed.name), error);
-            }
+        } else if let (Err(_), Some(node), Some(document)) = (&result, node, &self.document)
+            && read(&document.tree).is_dir(node)
+        {
+            // Part of the folder may be gone.
+            self.rescan(node, context);
+        }
+        if let Err(error) = result {
+            let title = if gone {
+                format!("{} is gone", doomed.name)
+            } else {
+                format!("{} was not deleted", doomed.name)
+            };
+            self.fail(&title, error);
         }
     }
 

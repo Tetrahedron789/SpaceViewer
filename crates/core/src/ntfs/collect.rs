@@ -273,10 +273,10 @@ impl Chunk {
 /// Appends a UTF-16LE name; returns whether the result cannot be used in a path.
 fn push_name(names: &mut String, utf16: &[u8]) -> bool {
     let start = names.len();
-    let units = utf16.chunks_exact(2);
+    let (units, _) = utf16.as_chunks();
     let mut is_lossy = false;
     names.extend(
-        char::decode_utf16(units.map(|unit| u16::from_le_bytes([unit[0], unit[1]]))).map(|unit| {
+        char::decode_utf16(units.iter().map(|&unit| u16::from_le_bytes(unit))).map(|unit| {
             unit.unwrap_or_else(|_| {
                 is_lossy = true;
                 char::REPLACEMENT_CHARACTER

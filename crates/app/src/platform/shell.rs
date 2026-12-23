@@ -373,7 +373,8 @@ fn is_share(path: &str) -> bool {
         .is_some_and(|rest| !rest.starts_with(r"?\") && !rest.starts_with(r".\"))
 }
 
-fn is_missing(path: &str) -> bool {
+/// Whether nothing is there any more.
+pub fn is_missing(path: &str) -> bool {
     std::fs::symlink_metadata(verbatim(path))
         .is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }

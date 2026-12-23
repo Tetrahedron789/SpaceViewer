@@ -14,6 +14,7 @@ public static class Native {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr window, int x, int y, int w, int h, bool repaint);
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -165,7 +166,7 @@ try {
     Start-App "`"$root`""
     $map = Find 'treemap' 30
     Check 'the treemap appears' ([bool]$map)
-    $script:process.Refresh()
+    [void](Wait-Until { $script:process.Refresh(); $script:process.MainWindowTitle -like '*Sample files - SpaceViewer' } 5)
     $title = $script:process.MainWindowTitle
     Check "the title names the folder ($title, $($script:window.Current.Name))" ($title -like '*Sample files - SpaceViewer')
     Start-Sleep -Milliseconds 900
@@ -257,6 +258,8 @@ try {
 
     # Rescan notices outside changes.
     Remove-Item -Recurse -Force (Join-Path $root 'Projects')
+    # Closing its progress window, the shell takes a moment to give the focus back.
+    Check 'the window is active again' ([bool](Wait-Until { [Native]::GetForegroundWindow() -eq $script:process.MainWindowHandle } 10))
     Keys '{F5}'
     Check 'F5 picks up outside changes' ([bool](Wait-Until { (Text 'status-item') -like '*in 14 files*' } 10))
 
@@ -292,6 +295,12 @@ try {
     Check 'recycling on a share is refused' ([bool](Find-Name 'Pictures was not deleted' 15))
     Check 'nothing on the share was deleted' ((Get-ChildItem -Recurse -File (Join-Path $root 'Pictures')).Count -eq 4)
     Shot 'share'
+    Stop-App
+
+    # ---- a large folder, read folder by folder ----------------------------------------------------
+    Start-App "`"$env:SystemRoot`""
+    Check 'the Windows folder is scanned' ([bool](Find 'treemap' 120))
+    Write-Host "      $(Text 'status-item'); $(Text 'status-scan')"
     Stop-App
 
     # ---- a whole drive --------------------------------------------------------------------------

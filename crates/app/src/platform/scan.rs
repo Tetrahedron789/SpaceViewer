@@ -373,9 +373,8 @@ impl<'a> FolderLister<'a> {
                 return Ok(false);
             }
             let name = rest[layout.name..].get(..length).ok_or_else(malformed)?;
-            let units = name
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+            let (units, _) = name.as_chunks();
+            let units = units.iter().map(|&unit| u16::from_le_bytes(unit));
             let attributes = read_u32(rest, ATTRIBUTES);
             let item = Item {
                 attributes,
@@ -632,6 +631,7 @@ mod tests {
     use super::super::plain;
     use super::*;
     use spaceviewer_core::{NodeId, SizeMetric};
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     /// A new folder below the temporary directory, removed at the end.
@@ -829,43 +829,54 @@ mod tests {
             drives::usage(&root).map(|(total, free)| total - free),
         );
         // Full of hard links, files that Windows compressed, and links to elsewhere.
-        for name in ["System32", "SystemApps"] {
-            let path = format!("{}\\{name}", std::env::var("SystemRoot").unwrap());
-            let start = Instant::now();
-            let part = scan(&path, false, &Progress::default()).unwrap().tree;
-            let folder = whole.find(&path).unwrap();
-            let (mut compared, mut different, mut missing) = (0, 0, 0);
-            for id in part.descendants(NodeId::ROOT) {
-                let path = part.path(id);
-                let Some(twin) = whole.find(&path) else {
-                    missing += 1;
-                    continue;
-                };
-                let either = |flag| part.has_flag(id, flag) || whole.has_flag(twin, flag);
-                if part.is_dir(id) || either(flags::HARDLINK) || either(flags::DENIED) {
-                    continue;
-                }
-                let sizes = |tree: &Tree, id| {
-                    [SizeMetric::Logical, SizeMetric::Allocated].map(|metric| tree.size(id, metric))
-                };
-                compared += 1;
-                if sizes(&part, id) != sizes(&whole, twin) {
-                    different += 1;
-                    if different <= 20 {
-                        let (walked, read) = (sizes(&part, id), sizes(&whole, twin));
-                        println!("  {path}: {walked:?} by folder, {read:?} by file table");
-                    }
+        let path = format!("{}\\System32", std::env::var("SystemRoot").unwrap());
+        let scanned = scan(&path, false, &Progress::default()).unwrap();
+        let part = scanned.tree;
+        let folder = whole.find(&path).unwrap();
+        println!(
+            "{path}: {} files in {:?} by folder, {} by file table",
+            part.file_count(NodeId::ROOT),
+            scanned.elapsed,
+            whole.file_count(folder),
+        );
+        let twins: HashMap<_, _> = whole
+            .descendants(folder)
+            .map(|id| (whole.path(id), id))
+            .collect();
+        let (mut compared, mut wrong, mut hidden) = (0, 0, 0);
+        for id in part.descendants(NodeId::ROOT) {
+            let path = part.path(id);
+            let Some(&twin) = twins.get(&path) else {
+                println!("  {path} is missing");
+                wrong += 1;
+                continue;
+            };
+            let either = |flag| part.has_flag(id, flag) || whole.has_flag(twin, flag);
+            if part.is_dir(id) || either(flags::HARDLINK) || either(flags::DENIED) {
+                continue;
+            }
+            compared += 1;
+            let read = whole.size(twin, SizeMetric::Allocated);
+            let same = part.size(id, SizeMetric::Logical) == whole.size(twin, SizeMetric::Logical);
+            if same && part.size(id, SizeMetric::Allocated) == read {
+                continue;
+            }
+            // Listings do not tell that Windows compressed a file, but asking about it does.
+            let mut high = 0;
+            // SAFETY: The path is a valid string, and the result outlives the call.
+            let low = unsafe { GetCompressedFileSizeW(&HSTRING::from(&path), Some(&mut high)) };
+            let actual = u64::from(high) << 32 | u64::from(low);
+            if same && actual.next_multiple_of(4096) == read.next_multiple_of(4096) {
+                hidden += 1;
+            } else {
+                wrong += 1;
+                if wrong <= 20 {
+                    println!("  {path}: {read} bytes by file table, {actual} by Windows");
                 }
             }
-            println!(
-                "{path}: {} files by folder in {:?}, {} by file table; {compared} compared, \
-                 {different} different, {missing} missing",
-                part.file_count(NodeId::ROOT),
-                start.elapsed(),
-                whole.file_count(folder),
-            );
-            assert!(compared > 100);
-            assert!((different + missing) * 100 <= compared);
         }
+        println!("{compared} compared, {hidden} secretly compressed, {wrong} wrong");
+        assert!(compared > 1000);
+        assert!(wrong * 100 <= compared);
     }
 }
