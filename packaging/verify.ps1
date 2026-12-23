@@ -7,7 +7,9 @@ New-Item -ItemType Directory -Force $folder | Out-Null
 Set-Content "$folder\other.dll" 'not ours'
 $run = Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /DIR=`"$folder`"" -PassThru -Wait
 if ($run.ExitCode) { throw "setup returned $($run.ExitCode)" }
-if (-not (Test-Path "$folder\licenses\WindowsAppSDK-LICENSE.txt")) { throw 'the licences are missing' }
+foreach ($name in 'SpaceViewer', 'WindowsAppSDK') {
+    if (-not (Test-Path "$folder\licenses\$name-LICENSE.txt")) { throw "the licence of $name is missing" }
+}
 $menu = (Get-Item 'HKCU:\Software\Classes\Directory\shell\SpaceViewer\command').GetValue('')
 if ($menu -ne "`"$folder\SpaceViewer.exe`" `"%1`"") { throw "unexpected Explorer command: $menu" }
 

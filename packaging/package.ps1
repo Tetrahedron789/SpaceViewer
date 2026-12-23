@@ -22,9 +22,10 @@ Get-ChildItem $built -Force |
     Copy-Item -Destination $stage -Recurse
 Rename-Item "$stage/spaceviewer.exe" 'SpaceViewer.exe'
 Copy-Item packaging/licenses "$stage/licenses" -Recurse
+Copy-Item LICENSE "$stage/licenses/SpaceViewer-LICENSE.txt"
 # Setup asks for consent to these, because Microsoft's terms require it.
 $terms = 'target/package/terms.txt'
-@('SpaceViewer contains components of the Microsoft Windows App SDK, which come with the terms below.'
+@('SpaceViewer is available under the MIT licence. It contains components of the Microsoft Windows App SDK, which come with the terms below.'
     'The "licenses" folder of the installed application has the terms of all components.', ''
     Get-Content packaging/licenses/WindowsAppSDK-LICENSE.txt) | Set-Content $terms -Encoding utf8BOM
 

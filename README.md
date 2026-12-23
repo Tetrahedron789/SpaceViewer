@@ -158,7 +158,11 @@ that SpaceViewer needs.
 Every pull request and every push to `main` is tested on Windows, including the user interface. Pushing a tag such as
 `v1.0.0` runs the same checks and then publishes a release.
 
-## Third-party components
+## Licence
+
+SpaceViewer is available under the [MIT licence](LICENSE).
+
+### Third-party components
 
 The packages contain the Windows App SDK runtime and WebView2 components, © Microsoft Corporation, and
 several open-source Rust libraries. Their terms are in [`packaging/licenses`](packaging/licenses) and in
