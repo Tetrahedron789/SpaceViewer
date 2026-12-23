@@ -253,10 +253,11 @@ pub fn properties(path: &str) -> Result<(), String> {
     .map(drop)
 }
 
-pub fn copy_text(text: &str) -> Result<(), String> {
+/// `owner` is the window that Windows records as the clipboard's owner.
+pub fn copy_text(text: &str, owner: isize) -> Result<(), String> {
     const UNICODE_TEXT: u32 = 13;
     let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    open_clipboard()?;
+    open_clipboard(HWND(owner as *mut _))?;
     // SAFETY: The clipboard is open. The memory is as large as what is copied into it, and
     // belongs to the clipboard once handed over, or else is freed here.
     let result = unsafe {
@@ -284,11 +285,11 @@ pub fn copy_text(text: &str) -> Result<(), String> {
 }
 
 /// Other programs may hold the clipboard for a moment.
-fn open_clipboard() -> Result<(), String> {
+fn open_clipboard(owner: HWND) -> Result<(), String> {
     let mut attempts = 0;
     loop {
         // SAFETY: Every success is followed by `CloseClipboard`.
-        match unsafe { OpenClipboard(None) } {
+        match unsafe { OpenClipboard(Some(owner)) } {
             Ok(()) => return Ok(()),
             Err(_) if attempts < 10 => {
                 attempts += 1;

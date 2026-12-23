@@ -64,6 +64,8 @@ pub enum Message {
     Vetted(Box<Doomed>, Option<&'static str>),
     ConfirmClosed(ContentDialogResult),
     Dispose(Box<Doomed>, isize),
+    /// The path to put on the clipboard, and the window that does.
+    Copy(String, isize),
     Disposed(Box<Doomed>, shell::Disposed),
     DismissNotice,
     NoticeAction,
@@ -361,6 +363,11 @@ impl Component for SpaceViewer {
                     && result == ContentDialogResult::Primary
                 {
                     self.dispose(doomed, context);
+                }
+            }
+            Message::Copy(path, owner) => {
+                if let Err(error) = shell::copy_text(&path, owner) {
+                    self.fail(&path, error);
                 }
             }
             Message::Dispose(doomed, owner) => {
@@ -1041,7 +1048,13 @@ impl SpaceViewer {
             Action::Zoom => Ok(()),
             Action::Open => shell::open(&path),
             Action::Reveal => shell::reveal(&path),
-            Action::CopyPath => shell::copy_text(&path),
+            Action::CopyPath => {
+                let path = path.clone();
+                context
+                    .run_window(move |window| Message::Copy(path, window.as_raw() as isize))
+                    .then_some(())
+                    .ok_or_else(|| "The window is not available.".into())
+            }
             Action::Properties => shell::properties(&path),
             Action::Rescan => {
                 self.rescan_now(node, context);
@@ -1277,9 +1290,20 @@ fn doubt(error: ScanError, root: &str) -> ScanError {
 
 /// Leaves either the complete file or what was there before.
 fn write_csv(tree: &Tree, view: NodeId, path: &Path) -> std::io::Result<()> {
-    let temporary = path.with_added_extension("tmp");
+    // A name that is free, so that no other file is overwritten.
+    let mut attempt = 0;
+    let (temporary, file) = loop {
+        let temporary = path.with_added_extension(format!("{}-{attempt}.tmp", std::process::id()));
+        match std::fs::File::create_new(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let write = || {
-        let mut file = std::io::BufWriter::new(std::fs::File::create(&temporary)?);
+        let mut file = std::io::BufWriter::new(file);
         export::csv(tree, view, &mut file)?;
         file.into_inner()?.sync_all()?;
         std::fs::rename(&temporary, path)
@@ -1289,4 +1313,42 @@ fn write_csv(tree: &Tree, view: NodeId, path: &Path) -> std::io::Result<()> {
         _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_leaves_other_files_alone() {
+        let folder = std::env::temp_dir().join(format!("spaceviewer-csv-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join("report.csv");
+        let others = [
+            folder.join("report.csv.tmp"),
+            folder.join(format!("report.csv.{}-0.tmp", std::process::id())),
+        ];
+        for other in &others {
+            std::fs::write(other, "not ours").unwrap();
+        }
+        std::fs::write(&target, "old").unwrap();
+        let tree = Tree::from_batches(r"C:\Folder", flags::DIR, Vec::new());
+        write_csv(&tree, NodeId::ROOT, &target).unwrap();
+
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains(r"C:\Folder")
+        );
+        for other in &others {
+            assert_eq!(std::fs::read_to_string(other).unwrap(), "not ours");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+        // A folder cannot be replaced by the file, and nothing may be left behind.
+        let blocked = folder.join("blocked.csv");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_csv(&tree, NodeId::ROOT, &blocked).is_err());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

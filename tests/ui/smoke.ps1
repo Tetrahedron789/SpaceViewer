@@ -189,7 +189,7 @@ try {
     Shot 'context-menu'
     Check 'the context menu opens' ([bool](Find-Name 'Copy path' 5))
     Click (Find-Name 'Copy path' 5)
-    $copied = Get-Clipboard
+    $copied = Wait-Until { $text = Get-Clipboard; if ($text -like "$root\*") { $text } } 5
     Check "copy path fills the clipboard ($copied)" ($copied -like "$root\*")
 
     # Zoom: list, wheel, keyboard, history.
