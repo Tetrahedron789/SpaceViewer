@@ -20,7 +20,7 @@ try {
         for ($i = 0; $i -lt 120 -and $title -notlike '*Fonts - SpaceViewer'; $i++) {
             Start-Sleep -Milliseconds 500
             $app = Get-Process SpaceViewer -ErrorAction SilentlyContinue | Select-Object -First 1
-            $title = if ($app) { $app.MainWindowTitle }
+            $title = "$($app.MainWindowTitle)"
         }
         $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
         $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
