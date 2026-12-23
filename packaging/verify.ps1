@@ -91,8 +91,11 @@ function Test-Update($start, $runs, $package) {
     }
     if ((Get-FileHash $start).Hash -eq $before) { throw 'the update was not installed' }
     Write-Host "updated to the published $($offer.Value)"
-    # Setup programs before 1.1.0 did not know how to open it again.
-    if ([version]$offer.Groups[1].Value -ge [version]'1.1.0') { Close-App (Opened $runs) }
+    # Setup programs before 1.1.0 did not know how to open it again, and 1.1.0 only opens on Windows 11.
+    if ($offer.Groups[1].Value -eq '1.1.0' -and [Environment]::OSVersion.Version.Build -lt 22000) {
+        Start-Sleep -Seconds 5
+        Running $runs | Stop-Process -Force
+    } elseif ([version]$offer.Groups[1].Value -ge [version]'1.1.0') { Close-App (Opened $runs) }
 }
 $arch = [regex]::Match($setup, '-(x64|arm64)-').Groups[1].Value
 Test-Update "$folder\SpaceViewer.exe" "$folder\SpaceViewer.exe" 'setup'
