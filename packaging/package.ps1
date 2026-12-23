@@ -18,7 +18,7 @@ Get-ChildItem $built -Force |
     Where-Object { $_.Extension -notin '.d', '.pdb', '.rlib', '.lib', '.exp', '.cargo-lock' } |
     Copy-Item -Destination $stage -Recurse
 Rename-Item "$stage/spaceviewer.exe" 'SpaceViewer.exe'
-Copy-Item README.md $stage
+(Get-Content README.md) -notmatch '^!\[' | Set-Content "$stage/README.md"
 
 $zip = "$Out/SpaceViewer-$version-$Arch-portable.zip"
 if (Test-Path $zip) { Remove-Item $zip }

@@ -4,6 +4,8 @@ A modern replacement for SpaceMonger: it shows what fills a drive or folder as a
 the area of every rectangle is the space the file or folder takes up. Written in Rust with a native
 WinUI 3 interface.
 
+![SpaceViewer showing a folder](docs/screenshot.png)
+
 ## Install
 
 Every CI run attaches two packages per architecture (x64 and Arm64):
@@ -47,6 +49,7 @@ The filter dims everything that does not match. Terms are combined with spaces, 
 When SpaceViewer runs as administrator, it reads the file table of NTFS drives directly. This takes
 seconds for a whole drive and includes folders that Windows otherwise keeps closed. Everything else
 is scanned folder by folder with several threads, which needs no special rights.
+The first such scan after a restart can take minutes on a drive with a million files.
 
 ### What the numbers mean
 

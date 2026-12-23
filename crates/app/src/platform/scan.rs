@@ -108,9 +108,9 @@ fn walk_folders(path: &str, source: &Source, progress: &Progress) -> Result<Tree
     let threads = if source.remote || has_seek_penalty(path) {
         4
     } else {
-        std::thread::available_parallelism().map_or(4, |count| count.get().clamp(4, 16))
+        // They mostly wait for the drive, which works best with many requests at once.
+        std::thread::available_parallelism().map_or(8, |count| (count.get() * 2).clamp(8, 32))
     };
-    let threads = std::env::var("BENCH_THREADS").map_or(threads, |text| text.parse().unwrap());
     walk(path, threads, progress, || {
         FolderLister::new(path, source, progress)
     })
@@ -268,7 +268,6 @@ enum Api {
 }
 
 struct FolderLister<'a> {
-    fast: bool,
     root: &'a str,
     source: &'a Source,
     progress: &'a Progress,
@@ -314,7 +313,6 @@ impl<'a> FolderLister<'a> {
             buffer: vec![0; BUFFER + ALIGNMENT],
             name: String::new(),
             folder: Vec::new(),
-            fast: std::env::var_os("BENCH_FAST").is_some(),
         }
     }
 
@@ -476,8 +474,7 @@ impl<'a> FolderLister<'a> {
         let missing = reported == 0 && item.logical > 0 && !cloud;
         // Listings give the original size of files that Windows itself compressed, and nothing to
         // tell them by. Compression cannot save anything on smaller ones.
-        let suspicious = !self.fast
-            && self.source.ntfs
+        let suspicious = self.source.ntfs
             && !self.source.remote
             && !cloud
             && item.logical > MAX_RESIDENT.max(self.source.cluster);
@@ -774,23 +771,6 @@ mod tests {
         let folder = std::env::var("SystemRoot").unwrap();
         let cancelled = scan(&folder, true, &progress);
         assert!(matches!(cancelled, Err(ScanError::Cancelled)));
-    }
-
-    #[test]
-    #[ignore = "measures"]
-    fn speed() {
-        for path in [r"C:\Windows\WinSxS", r"C:\Program Files (x86)"] {
-            for round in ["cold", "warm"] {
-                let scanned = scan(path, false, &Progress::default()).unwrap();
-                println!(
-                    "BENCH {round} {path}: {} files, {} folders, {} bytes in {:?}",
-                    scanned.tree.file_count(NodeId::ROOT),
-                    scanned.tree.dir_count(NodeId::ROOT),
-                    scanned.tree.size(NodeId::ROOT, SizeMetric::Allocated),
-                    scanned.elapsed
-                );
-            }
-        }
     }
 
     #[test]
