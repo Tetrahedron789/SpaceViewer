@@ -9,7 +9,7 @@ use windows::Win32::Security::{
     TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MessageBoxW,
@@ -35,6 +35,12 @@ impl Drop for Token {
         // SAFETY: This value owns the handle.
         let _ = unsafe { CloseHandle(self.0) };
     }
+}
+
+/// Lets the installer see that the application is running (`AppMutex` in `installer.iss`).
+pub fn announce() {
+    // SAFETY: The name is a constant. The handle stays open until the process ends.
+    let _ = unsafe { CreateMutexW(None, false, w!("SpaceViewer-6F0C7C1E")) };
 }
 
 pub fn is_elevated() -> bool {

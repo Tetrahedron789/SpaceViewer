@@ -108,10 +108,9 @@ fn walk_folders(path: &str, source: &Source, progress: &Progress) -> Result<Tree
     let threads = if source.remote || has_seek_penalty(path) {
         4
     } else {
-        // They mostly wait for the drive, which works best with many requests at once.
-        std::thread::available_parallelism().map_or(8, |count| (count.get() * 2).clamp(8, 32))
+        // They mostly wait for the drive. Measured on cold caches, more of them were slower.
+        std::thread::available_parallelism().map_or(4, |count| count.get().clamp(4, 16))
     };
-    let threads = std::env::var("BENCH_THREADS").map_or(threads, |text| text.parse().unwrap());
     walk(path, threads, progress, || {
         FolderLister::new(path, source, progress)
     })
@@ -772,31 +771,6 @@ mod tests {
         let folder = std::env::var("SystemRoot").unwrap();
         let cancelled = scan(&folder, true, &progress);
         assert!(matches!(cancelled, Err(ScanError::Cancelled)));
-    }
-
-    #[test]
-    #[ignore = "measures"]
-    fn speed() {
-        let progress = Progress::default();
-        let done = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for second in 1.. {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    if done.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if second % 10 == 0 {
-                        let files = progress.files.load(Ordering::Relaxed);
-                        let folders = progress.folders.load(Ordering::Relaxed);
-                        println!("BENCH {second} s: {files} files, {folders} folders");
-                    }
-                }
-            });
-            let scanned = scan(r"C:\Windows", false, &progress).unwrap();
-            done.store(true, Ordering::Relaxed);
-            println!("BENCH cold total {:?}", scanned.elapsed);
-        });
     }
 
     #[test]

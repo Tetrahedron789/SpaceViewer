@@ -4,6 +4,9 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $target = @{ x64 = 'x86_64-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }[$Arch]
 $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -notmatch "^v$([regex]::Escape($version))(-|$)") {
+    throw "tag $env:GITHUB_REF_NAME does not match version $version"
+}
 
 cargo build --release --locked --package spaceviewer --target $target
 if ($LASTEXITCODE) { throw 'the build failed' }
@@ -14,11 +17,16 @@ $stage = "target/package/SpaceViewer-$version-$Arch"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage, $Out | Out-Null
 Get-ChildItem $built -Force |
-    Where-Object { $_.Name -notin 'deps', 'build', 'examples', 'incremental', '.fingerprint' } |
-    Where-Object { $_.Extension -notin '.d', '.pdb', '.rlib', '.lib', '.exp', '.cargo-lock' } |
+    Where-Object { $_.Name -notlike '.*' -and $_.Name -notin 'deps', 'build', 'examples', 'incremental' } |
+    Where-Object { $_.Extension -notin '.d', '.pdb', '.rlib', '.lib', '.exp' } |
     Copy-Item -Destination $stage -Recurse
 Rename-Item "$stage/spaceviewer.exe" 'SpaceViewer.exe'
-(Get-Content README.md) -notmatch '^!\[' | Set-Content "$stage/README.md"
+Copy-Item packaging/licenses "$stage/licenses" -Recurse
+# Setup asks for consent to these, because Microsoft's terms require it.
+$terms = 'target/package/terms.txt'
+@('SpaceViewer contains components of the Microsoft Windows App SDK, which come with the terms below.'
+    'The "licenses" folder of the installed application has the terms of all components.', ''
+    Get-Content packaging/licenses/WindowsAppSDK-LICENSE.txt) | Set-Content $terms -Encoding utf8BOM
 
 $zip = "$Out/SpaceViewer-$version-$Arch-portable.zip"
 if (Test-Path $zip) { Remove-Item $zip }
@@ -26,6 +34,6 @@ Compress-Archive $stage $zip -CompressionLevel Optimal
 
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 if (-not (Test-Path $iscc)) { throw 'Inno Setup 6 is required for the installer' }
-& $iscc /Qp "/DVersion=$version" "/DArch=$Arch" "/DStage=$((Resolve-Path $stage).Path)" "/O$((Resolve-Path $Out).Path)" packaging/installer.iss
+& $iscc /Qp "/DVersion=$version" "/DArch=$Arch" "/DStage=$((Resolve-Path $stage).Path)" "/DTerms=$((Resolve-Path $terms).Path)" "/O$((Resolve-Path $Out).Path)" packaging/installer.iss
 if ($LASTEXITCODE) { throw 'the installer failed' }
 Get-ChildItem $Out | Format-Table Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }

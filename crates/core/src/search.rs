@@ -672,6 +672,8 @@ mod tests {
 
     #[test]
     fn categories_match_by_label_or_singular() {
+        assert!(hit(r#"type:"disk images""#, "a.iso", 1));
+        assert!(!hit(r#"type:"disk images""#, "a.mp4", 1));
         for text in [
             "type:video",
             "type:VIDEOS",

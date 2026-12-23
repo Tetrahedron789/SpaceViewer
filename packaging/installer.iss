@@ -1,4 +1,4 @@
-; Compiled by packaging/package.ps1, which defines Version, Arch and Stage.
+; Compiled by packaging/package.ps1, which defines Version, Arch, Stage and Terms.
 #if Arch == "arm64"
   #define Allowed "arm64"
 #else
@@ -27,16 +27,12 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+AppMutex=SpaceViewer-6F0C7C1E
+LicenseFile={#Terms}
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: "explorer"; Description: "Add ""Open in SpaceViewer"" to the menu of folders and drives"
-
-[InstallDelete]
-; Runtime files of an older version must not mix with the new ones.
-Type: files; Name: "{app}\*.dll"
-Type: files; Name: "{app}\*.winmd"
-Type: files; Name: "{app}\*.pri"
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
@@ -53,6 +49,9 @@ Root: HKA; Subkey: "Software\Classes\Drive\shell\SpaceViewer"; ValueType: string
 Root: HKA; Subkey: "Software\Classes\Drive\shell\SpaceViewer"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\SpaceViewer.exe"; Tasks: explorer
 ; A trailing backslash would escape the closing quote, so the drive is passed as "C:\."
 Root: HKA; Subkey: "Software\Classes\Drive\shell\SpaceViewer\command"; ValueType: string; ValueData: """{app}\SpaceViewer.exe"" ""%1."""; Tasks: explorer
+; Clearing the task in a later setup takes the entries away again.
+Root: HKA; Subkey: "Software\Classes\Directory\shell\SpaceViewer"; ValueType: none; Flags: deletekey; Tasks: not explorer
+Root: HKA; Subkey: "Software\Classes\Drive\shell\SpaceViewer"; ValueType: none; Flags: deletekey; Tasks: not explorer
 
 [Run]
 Filename: "{app}\SpaceViewer.exe"; Description: "Start SpaceViewer"; Flags: nowait postinstall skipifsilent

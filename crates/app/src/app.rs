@@ -269,10 +269,12 @@ impl Component for SpaceViewer {
                 }
             }
             Message::CancelScan => {
+                self.probe += 1;
                 self.cancel_job();
                 self.scan_changed(context);
             }
             Message::Home => {
+                self.probe += 1;
                 self.cancel_job();
                 self.close_document();
                 self.show_settings = false;
@@ -302,7 +304,7 @@ impl Component for SpaceViewer {
                     self.select(Some(from));
                 }
             }
-            Message::Rescan => self.rescan(self.history.current(), context),
+            Message::Rescan => self.rescan_now(self.history.current(), context),
             Message::Filter(text) => {
                 if text != self.filter {
                     self.filter = text;
@@ -607,12 +609,23 @@ impl SpaceViewer {
             && let Some(document) = &self.document
             && let Some(path) = self.recheck.pop()
         {
-            let node = read(&document.tree).find(&path);
+            let node = {
+                let tree = read(&document.tree);
+                tree.find(&path).filter(|&node| tree.is_dir(node))
+            };
             if let Some(node) = node {
                 self.rescan(node, context);
             }
         }
         self.notice = self.notice.take().or(notice);
+    }
+
+    /// Rescans at the user's request, which outdates a path that is still being checked.
+    fn rescan_now(&mut self, node: NodeId, context: &ComponentContext<Self>) {
+        if self.job.is_none() {
+            self.probe += 1;
+        }
+        self.rescan(node, context);
     }
 
     fn rescan(&mut self, node: NodeId, context: &ComponentContext<Self>) {
@@ -683,7 +696,6 @@ impl SpaceViewer {
     }
 
     fn cancel_job(&mut self) {
-        self.probe += 1;
         self.gone.clear();
         if let Some(job) = self.job.take() {
             job.progress.cancel();
@@ -1032,7 +1044,7 @@ impl SpaceViewer {
             Action::CopyPath => shell::copy_text(&path),
             Action::Properties => shell::properties(&path),
             Action::Rescan => {
-                self.rescan(node, context);
+                self.rescan_now(node, context);
                 Ok(())
             }
             Action::Recycle | Action::Delete => {
@@ -1128,9 +1140,8 @@ impl SpaceViewer {
                 }
             }
             shell::Left::Unsure => {
-                if let (Some(node), Some(document)) = (node, &self.document)
-                    && read(&document.tree).is_dir(node)
-                {
+                // A running scan may have listed what was deleted since.
+                if self.job.is_some() || node.is_some() {
                     self.recheck.push(doomed.path);
                     self.scan_changed(context);
                 }

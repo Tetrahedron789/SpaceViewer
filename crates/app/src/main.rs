@@ -17,6 +17,7 @@ mod view;
 fn main() {
     // Explorer and our own elevated restart pass a folder to scan.
     let initial = std::env::args().nth(1).filter(|path| !path.is_empty());
+    platform::process::announce();
     let launch = app::Launch { initial };
     let result = windows_reactor::App::run_component::<app::SpaceViewer>(launch);
     model::work::finish();
