@@ -54,6 +54,10 @@ pub struct Settings {
     pub confirm_recycle: bool,
     /// Read the Master File Table directly when running as administrator.
     pub fast_scan: bool,
+    /// Look for a new version once a day.
+    pub check_updates: bool,
+    /// When that was last done, in seconds since the Unix epoch.
+    pub last_check: i64,
     pub placement: Option<Placement>,
     /// Most recent first.
     pub recent: Vec<String>,
@@ -72,6 +76,8 @@ impl Default for Settings {
             animate: true,
             confirm_recycle: true,
             fast_scan: true,
+            check_updates: true,
+            last_check: 0,
             placement: None,
             recent: Vec::new(),
         }

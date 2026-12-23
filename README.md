@@ -40,6 +40,7 @@ cleaning up stands out at once. Items too small to draw are combined into one gr
   the computer needs to start cannot be deleted from here.
 - **Honest numbers.** Compressed, sparse and online-only files count with the space they really
   occupy, and on NTFS drives, files with several hard links count once.
+- **Stays up to date.** Tells you about a new version and installs it at the press of a button.
 - **CSV export** of the current folder with everything in it.
 - **Native look:** light and dark theme, follows the Windows setting.
 
@@ -65,6 +66,16 @@ Windows 10 version 1809 or later is required. Nothing else needs to be installed
 > [!NOTE]
 > The files are not code-signed, so Windows SmartScreen may warn you on the first start. Choose
 > **More info**, then **Run anyway**. `SHA256SUMS.txt` in each release lists the checksums.
+
+### Updates
+
+Once a day, SpaceViewer looks for a new version and shows a notice when there is one. **Update** then
+downloads the installer, compares it with the checksum in the release, installs it and opens
+SpaceViewer again. Nothing is downloaded or installed until you press it. With the portable version,
+the button opens the download page instead.
+
+Under **Settings**, you can turn the daily check off or check right away. Versions before 1.1.0 cannot
+update themselves; install the latest version over them once.
 
 ## Using it
 
@@ -130,8 +141,10 @@ minutes when there are hundreds of thousands of files; later ones are much faste
 
 ### Privacy
 
-SpaceViewer itself makes no network connections and collects nothing. It contains components from
-Microsoft, which have [terms of their own](#third-party-components). Settings and recent folders are
+SpaceViewer collects nothing. Its only network connection is the [check for updates](#updates), which
+asks GitHub for the latest release and sends nothing about you, your PC or your files. As with any
+website, GitHub sees your IP address. You can turn the check off in the settings. SpaceViewer contains
+components from Microsoft, which have [terms of their own](#third-party-components). Settings and recent folders are
 stored in `%LOCALAPPDATA%\SpaceViewer\settings.json`.
 
 ## Building

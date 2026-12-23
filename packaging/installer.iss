@@ -55,3 +55,11 @@ Root: HKA; Subkey: "Software\Classes\Drive\shell\SpaceViewer"; ValueType: none; 
 
 [Run]
 Filename: "{app}\SpaceViewer.exe"; Description: "Start SpaceViewer"; Flags: nowait postinstall skipifsilent
+; An update that the application started opens it again.
+Filename: "{app}\SpaceViewer.exe"; Flags: nowait runasoriginaluser; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;

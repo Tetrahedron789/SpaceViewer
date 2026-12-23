@@ -15,7 +15,7 @@ pub fn save(settings: &Settings) -> io::Result<()> {
     save_to(&folder()?, settings)
 }
 
-fn folder() -> io::Result<PathBuf> {
+pub(super) fn folder() -> io::Result<PathBuf> {
     let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     variable("SPACEVIEWER_DATA")
         .map(PathBuf::from)

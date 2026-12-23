@@ -1,10 +1,12 @@
 //! Everything that talks to Windows directly, apart from the user interface.
 
 pub mod drives;
+mod http;
 pub mod process;
 pub mod scan;
 pub mod shell;
 pub mod store;
+pub mod update;
 
 use std::io;
 use windows::Win32::Foundation::WIN32_ERROR;

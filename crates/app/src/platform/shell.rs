@@ -89,7 +89,7 @@ pub(super) fn launch(launch: &Launch) -> Result<bool, String> {
     let verb = launch.verb.map(HSTRING::from);
     let file = HSTRING::from(launch.file);
     let arguments = HSTRING::from(launch.arguments);
-    let folder = Path::new(launch.file).parent().map(HSTRING::from);
+    let folder = folder_of(launch.file).map(HSTRING::from);
     let pointer = |text: &Option<HSTRING>| {
         text.as_ref()
             .map_or(PCWSTR::null(), |text| PCWSTR(text.as_ptr()))
@@ -109,6 +109,22 @@ pub(super) fn launch(launch: &Launch) -> Result<bool, String> {
         Ok(()) => Ok(true),
         Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
         Err(error) => Err(describe(error.code())),
+    }
+}
+
+/// The folder of a file, but nothing for a web address.
+fn folder_of(path: &str) -> Option<&str> {
+    let path = Path::new(path);
+    path.is_absolute()
+        .then(|| path.parent().and_then(Path::to_str))?
+}
+
+/// Shows a web page in the browser, which never gets the rights of this process.
+pub fn browse(address: &str) -> Result<(), String> {
+    if process::is_elevated() {
+        open_from_desktop(address)
+    } else {
+        launch(&Launch::new(address)).map(drop)
     }
 }
 
@@ -158,7 +174,7 @@ fn open_from_desktop(path: &str) -> Result<(), String> {
 
 /// Has the process that shows the desktop, which is not elevated, start a file.
 fn launch_from_desktop(path: &str) -> WinResult<()> {
-    let folder = Path::new(path).parent().and_then(Path::to_str);
+    let folder = folder_of(path);
     let (file, folder, empty) = (
         BSTR::from(path),
         BSTR::from(folder.unwrap_or_default()),

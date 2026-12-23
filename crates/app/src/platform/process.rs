@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXICON, SM_CXSMICON, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SendMessageW, SystemParametersInfoW, WM_SETICON,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
+use windows::core::{BOOL, HSTRING, Owned, PCWSTR, Result, w};
 
 /// Access token of this process.
 struct Token(HANDLE);
@@ -37,10 +37,15 @@ impl Drop for Token {
     }
 }
 
-/// Lets the installer see that the application is running (`AppMutex` in `installer.iss`).
-pub fn announce() {
-    // SAFETY: The name is a constant. The handle stays open until the process ends.
-    let _ = unsafe { CreateMutexW(None, false, w!("SpaceViewer-6F0C7C1E")) };
+/// Lets the installer see that the application is running (`AppMutex` in `installer.iss`), as long
+/// as the result is kept.
+pub fn announce() -> Option<Owned<HANDLE>> {
+    // SAFETY: The name is a constant, and nothing else closes the new handle.
+    unsafe {
+        CreateMutexW(None, false, w!("SpaceViewer-6F0C7C1E"))
+            .ok()
+            .map(|handle| Owned::new(handle))
+    }
 }
 
 pub fn is_elevated() -> bool {

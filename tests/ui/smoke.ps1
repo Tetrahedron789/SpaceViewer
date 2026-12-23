@@ -147,10 +147,17 @@ foreach ($name in $plan.Keys) {
 (Get-Item (Join-Path $root 'Videos\Wedding.mkv')).LastWriteTime = '2021-06-01'
 $env:SPACEVIEWER_DATA = Join-Path $env:RUNNER_TEMP 'spaceviewer-data'
 if (Test-Path $env:SPACEVIEWER_DATA) { Remove-Item -Recurse -Force $env:SPACEVIEWER_DATA }
+# A notice about a new version would move everything else.
+New-Item -ItemType Directory $env:SPACEVIEWER_DATA | Out-Null
+Set-Content (Join-Path $env:SPACEVIEWER_DATA 'settings.json') '{"check_updates":false}' -Encoding ascii
+$published = 'https://github.com/Tetrahedron789/SpaceViewer/releases/latest/download/SHA256SUMS.txt'
+try { [void](Invoke-WebRequest $published -UseBasicParsing); $available = $true } catch { $available = $false; Write-Host "no published files: $_" }
 
 try {
     # ---- home -----------------------------------------------------------------------------------
+    $env:SPACEVIEWER_PRETEND_VERSION = '1.0.0'
     Start-App ''
+    $env:SPACEVIEWER_PRETEND_VERSION = $null
     Check 'home page appears' ([bool](Find 'home-heading' 20))
     Check 'the system drive is listed' ([bool](Find 'drive-C' 15))
     Start-Sleep -Milliseconds 700
@@ -158,6 +165,15 @@ try {
     Click (Find 'settings')
     Check 'settings open' ([bool](Find 'theme'))
     Shot 'settings'
+    Check 'nothing looks for updates when that is off' (-not (Find 'notice-update' 1))
+    Click (Find 'check-updates')
+    if ($available) {
+        $offer = Find 'notice-update' 45
+        Check "a new version is offered ($($offer.Current.Name))" ($offer -and $offer.Current.Name -eq 'Open download page')
+    } else {
+        Check 'an unfinished release is not offered' ([bool](Find-Name 'This is the latest version' 45))
+    }
+    Shot 'update'
     Keys '{ESC}'
     Check 'Escape closes settings' (Gone 'theme')
     Stop-App
