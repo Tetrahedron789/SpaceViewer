@@ -1,8 +1,8 @@
 //! Scans real NTFS volumes made by ntfs-3g and synthetic ones covering what it cannot produce.
 
 use spaceviewer_core::ntfs::{Volume, scan};
-use spaceviewer_core::tree::flags::*;
-use spaceviewer_core::walk::{Progress, ScanError};
+use spaceviewer_core::tree::{Batch, flags::*};
+use spaceviewer_core::walk::{Lister, Progress, ScanError, walk};
 use spaceviewer_core::{NodeId, SizeMetric, Tree};
 use std::collections::BTreeMap;
 use std::io;
@@ -486,6 +486,39 @@ fn the_first_name_by_folder_and_order_carries_the_size() {
     assert_eq!(facts(&tree, "late\\a"), Some((HARDLINK, 0, 0)));
     assert_eq!(facts(&tree, "early\\A~1"), None);
     assert_eq!(facts(&tree, "early"), Some((DIR, 1024, 1024)));
+}
+
+#[test]
+fn a_walked_folder_is_matched_with_the_table() {
+    struct Folder;
+    impl Lister for Folder {
+        fn list(&mut self, _: &str, batch: &mut Batch, ids: &mut Vec<u64>) -> io::Result<()> {
+            // The second one is a new file that took the place of a deleted one.
+            for (name, sequence) in [("same", 7), ("reused", 8)] {
+                batch.push(name, 0, 1024, 1024, 0);
+                ids.push(reference(42, sequence));
+            }
+            Ok(())
+        }
+    }
+    let mut file = Record::file(42, 40, "a")
+        .name(reference(41, 1), "same")
+        .data(1024);
+    file.sequence = 7;
+    let mut tree = tree_of([
+        Record::folder(40, 5, "early"),
+        Record::folder(41, 5, "late"),
+        file,
+    ]);
+    assert_eq!(facts(&tree, "late\\same"), Some((HARDLINK, 0, 0)));
+    let fresh = walk("X:\\late", 1, &Progress::default(), || Folder).unwrap();
+    tree.graft(tree.find("X:\\late").unwrap(), &fresh);
+    assert_eq!(facts(&tree, "early\\a"), Some((0, 1024, 1024)));
+    assert_eq!(facts(&tree, "late\\same"), Some((HARDLINK, 0, 0)));
+    assert_eq!(facts(&tree, "late\\reused"), Some((0, 1024, 1024)));
+    tree.remove(tree.find("X:\\early").unwrap());
+    assert_eq!(facts(&tree, "late\\same"), Some((0, 1024, 1024)));
+    assert_eq!(facts(&tree, "late"), Some((DIR, 2048, 2048)));
 }
 
 #[test]

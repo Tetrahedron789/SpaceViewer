@@ -4,6 +4,7 @@
 pub mod category;
 pub mod export;
 pub mod format;
+pub mod gist;
 pub mod layout;
 pub mod nav;
 pub mod ntfs;

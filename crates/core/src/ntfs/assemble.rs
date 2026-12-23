@@ -3,7 +3,7 @@
 use super::collect::{Chunk, Extension, Link, Record};
 use super::record::Reference;
 use super::unsupported;
-use crate::tree::{Batch, Tree, flags};
+use crate::tree::{Batch, FileName, Tree, flags};
 use crate::walk::{Progress, ScanError};
 
 const ROOT_RECORD: u32 = 5;
@@ -32,7 +32,13 @@ pub(super) fn assemble(
     if progress.is_cancelled() {
         return Err(ScanError::Cancelled);
     }
-    Ok(Tree::from_batches(root_path, flags::DIR, batches.finish()))
+    let (batches, files) = batches.finish();
+    Ok(Tree::from_batches_with_files(
+        root_path,
+        flags::DIR,
+        batches,
+        files,
+    ))
 }
 
 /// The whole MFT, with extension records folded into their base records.
@@ -165,8 +171,8 @@ impl Table {
         /// A name of a file that has several, and where it ended up.
         struct Shared {
             link: Link,
-            batch: usize,
-            index: usize,
+            file: u64,
+            position: Position,
         }
 
         let (starts, children) = self.index_children();
@@ -200,8 +206,8 @@ impl Table {
                 } else if owner.links > 1 {
                     shared.push(Shared {
                         link,
-                        batch: number,
-                        index,
+                        file: u64::from(owner.sequence) << 48 | u64::from(link.owner.record),
+                        position: Position::new(number, index),
                     });
                 }
             }
@@ -213,11 +219,11 @@ impl Table {
                 .cmp(&key(b))
                 .then_with(|| self.name(&a.link).cmp(self.name(&b.link)))
         });
-        for pair in shared.windows(2) {
-            if pair[0].link.owner.record == pair[1].link.owner.record {
-                batches.batches[pair[1].batch].mark_hard_link(pair[1].index);
-            }
-        }
+        // The size goes to the name that comes first.
+        batches.shared = shared
+            .into_iter()
+            .map(|shared| (shared.file, shared.position))
+            .collect();
         Ok(batches)
     }
 
@@ -270,6 +276,11 @@ impl Position {
             index: index as u32,
         }
     }
+
+    /// The node id, once the batch has been given its first one.
+    fn id(self, batches: &[Batch]) -> u32 {
+        batches[self.batch as usize].first_id + self.index
+    }
 }
 
 /// Batches in breadth-first order. Ids are handed out last because the root may still grow.
@@ -277,6 +288,8 @@ impl Position {
 struct Batches {
     batches: Vec<Batch>,
     parents: Vec<Position>,
+    /// File references and names of files that have several.
+    shared: Vec<(u64, Position)>,
 }
 
 impl Batches {
@@ -308,20 +321,25 @@ impl Batches {
         self.open(Position::new(0, index))
     }
 
-    fn finish(self) -> Vec<Batch> {
+    fn finish(self) -> (Vec<Batch>, Vec<FileName>) {
         let mut batches = self.batches;
         let mut next = 1;
         for number in 0..batches.len() {
             let parent = self.parents[number];
             let parent = match number {
                 0 => 0,
-                _ => batches[parent.batch as usize].first_id + parent.index,
+                _ => parent.id(&batches),
             };
             let batch = &mut batches[number];
             batch.first_id = next;
             batch.parent = parent;
             next += batch.len() as u32;
         }
-        batches
+        let files = self.shared.into_iter().map(|(file, position)| FileName {
+            file,
+            node: position.id(&batches),
+        });
+        let files = files.collect();
+        (batches, files)
     }
 }

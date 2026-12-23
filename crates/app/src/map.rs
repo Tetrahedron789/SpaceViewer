@@ -5,6 +5,7 @@
 
 use crate::model::{SharedTree, describe_kind, read};
 use spaceviewer_core::category::{self, Category, Rgb};
+use spaceviewer_core::gist::Gist;
 use spaceviewer_core::layout::{Cell, Direction, Kind, Layout, Options, Rect as Area};
 use spaceviewer_core::search::Matches;
 use spaceviewer_core::settings::{ColorMode, Density};
@@ -26,6 +27,8 @@ use windows_text::{
     FontWeight, ParagraphAlignment, TextAlignment, TextFormat, TextLayout, Trimming, WordWrapping,
 };
 
+/// How far the tile of a folder is from the colour of a file.
+const FOLDER_GREY: f32 = 0.35;
 const ZOOM_TIME: Duration = Duration::from_millis(260);
 /// Pause between wheel zooms so one flick does not fall through several levels.
 const WHEEL_REST: Duration = Duration::from_millis(280);
@@ -33,10 +36,15 @@ const WHEEL_REST: Duration = Duration::from_millis(280);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MapEvent {
     Select(Option<NodeId>),
+    /// Selected with the keyboard.
+    Step(NodeId),
     Hover(Option<NodeId>),
     Zoom(NodeId),
     Open(NodeId),
-    Delete { node: NodeId, permanent: bool },
+    Delete {
+        node: NodeId,
+        permanent: bool,
+    },
     CopyPath(NodeId),
     Up,
 }
@@ -71,6 +79,7 @@ struct State {
     extra: Extra,
     style: Style,
     matches: Option<Rc<Matches>>,
+    gist: Option<Gist>,
     selected: Option<NodeId>,
     now: i64,
 
@@ -84,6 +93,8 @@ struct State {
     zoom: Option<Zoom>,
 
     hover: Option<usize>,
+    /// What the last [`MapEvent::Hover`] said.
+    reported: Option<NodeId>,
     pointer: Option<(f32, f32)>,
     wheel: i32,
     wheel_at: Option<Instant>,
@@ -149,9 +160,24 @@ impl Map {
             state.view = view;
             state.hover = None;
         }
+        state.reported = None;
         state.layout_stale = true;
         drop(state);
         self.invalidator.invalidate();
+    }
+
+    /// Follows the tree after it has renumbered its nodes; `view` is still the same folder.
+    pub fn renumbered(&self, view: NodeId) {
+        let mut state = self.state.borrow_mut();
+        state.view = view;
+        state.layout = Layout::default();
+        state.layout_stale = true;
+        state.matches = None;
+        state.gist = None;
+        state.selected = None;
+        state.hover = None;
+        state.departure = None;
+        state.zoom = None;
     }
 
     /// Changes the highlighted items without laying out again.
@@ -161,6 +187,15 @@ impl Map {
             return;
         }
         state.matches = matches;
+        state.base_stale = true;
+        drop(state);
+        self.invalidator.invalidate();
+    }
+
+    /// Provides the colours of folders that are drawn as a single tile.
+    pub fn set_gist(&self, gist: Gist) {
+        let mut state = self.state.borrow_mut();
+        state.gist = Some(gist);
         state.base_stale = true;
         drop(state);
         self.invalidator.invalidate();
@@ -212,6 +247,7 @@ impl Map {
                 let mut state = state.borrow_mut();
                 state.pointer = None;
                 state.hover = None;
+                state.reported = None;
                 drop(state);
                 invalidator.invalidate();
                 emit.call(MapEvent::Hover(None));
@@ -266,6 +302,7 @@ impl State {
             extra: Extra::default(),
             style,
             matches: None,
+            gist: None,
             selected: None,
             now: crate::platform::process::now(),
             layout: Layout::default(),
@@ -276,6 +313,7 @@ impl State {
             departure: None,
             zoom: None,
             hover: None,
+            reported: None,
             pointer: None,
             wheel: 0,
             wheel_at: None,
@@ -294,17 +332,21 @@ impl State {
     }
 
     fn pointer_moved(&mut self, info: PointerEventInfo) -> (bool, Option<MapEvent>) {
-        let (x, y) = (info.x as f32, info.y as f32);
-        self.pointer = Some((x, y));
-        let hover = self.layout.hit_test(x, y);
-        let changed = hover != self.hover;
-        self.hover = hover;
-        let node = hover.and_then(|index| self.cell_node(index));
+        self.point_at(&info);
+        let node = self.hover.and_then(|index| self.cell_node(index));
+        let changed = node != self.reported;
+        self.reported = node;
         (true, changed.then_some(MapEvent::Hover(node)))
     }
 
+    fn point_at(&mut self, info: &PointerEventInfo) {
+        let (x, y) = (info.x as f32, info.y as f32);
+        self.pointer = Some((x, y));
+        self.hover = self.layout.hit_test(x, y);
+    }
+
     fn pointer_pressed(&mut self, info: PointerEventInfo) -> (bool, Option<MapEvent>) {
-        self.pointer_moved(info);
+        self.point_at(&info);
         let node = self.hover.and_then(|index| self.cell_node(index));
         self.selected = node;
         (true, Some(MapEvent::Select(node)))
@@ -331,7 +373,7 @@ impl State {
         let inward = self.wheel > 0;
         self.wheel = 0;
         self.wheel_at = Some(now);
-        self.pointer_moved(info);
+        self.point_at(&info);
         let event = if inward {
             self.hover.and_then(|index| self.top_level_folder(index))
         } else {
@@ -377,12 +419,20 @@ impl State {
             let current = self
                 .selected
                 .and_then(|node| self.layout.nearest_cell(&tree, node));
+            // Free space and collapsed items cannot be selected, only passed over.
             let next = match current {
-                Some(index) => self.layout.neighbor(index, direction)?,
-                None => 0,
+                Some(index) => {
+                    let mut next = self.layout.neighbor(index, direction)?;
+                    while self.cell_node(next).is_none() {
+                        next = self.layout.neighbor(next, direction)?;
+                    }
+                    next
+                }
+                None => {
+                    (0..self.layout.cells.len()).find(|&index| self.cell_node(index).is_some())?
+                }
             };
-            self.cell_node(next)
-                .map(|node| MapEvent::Select(Some(node)))
+            self.cell_node(next).map(MapEvent::Step)
         };
         match info.key {
             VirtualKey::LEFT => step(Direction::Left),
@@ -461,7 +511,7 @@ impl State {
         }
         if self.base_stale || self.base.is_none() {
             let scale = ctx.scale();
-            let pixels = |length: f32| ((length * scale).ceil() as u32).max(1);
+            let pixels = |length: f32| ((length * scale).round() as u32).max(1);
             let base = ctx.device().create_render_target_with_dpi(
                 pixels(size.0),
                 pixels(size.1),
@@ -544,13 +594,24 @@ impl State {
     fn fill(&self, tree: &Tree, cell: &Cell, palette: &Palette) -> Rgb {
         let dark = self.style.dark;
         let folder = matches!(cell.kind, Kind::Folder { .. });
+        let gist = self.gist.as_ref().filter(|_| folder);
+        // A muted version of what the folder mostly contains.
+        let muted = |tint: Option<Rgb>| {
+            tint.map_or(palette.folder, |tint| tint.mix(palette.folder, FOLDER_GREY))
+        };
         let own = match self.style.color_mode {
             ColorMode::Depth => category::depth_color(usize::from(cell.depth), dark),
-            ColorMode::Kind if folder => palette.folder,
+            ColorMode::Kind if folder => muted(
+                gist.and_then(|gist| gist.category(cell.node))
+                    .map(|kind| category::category_color(kind, dark)),
+            ),
             ColorMode::Kind => {
                 category::category_color(Category::of_extension(tree.extension(cell.node)), dark)
             }
-            ColorMode::Age if folder => palette.folder,
+            ColorMode::Age if folder => muted(
+                gist.and_then(|gist| gist.newest(cell.node))
+                    .map(|newest| category::age_color(Some(newest), self.now, dark)),
+            ),
             ColorMode::Age => category::age_color(tree.modified(cell.node), self.now, dark),
         };
         match cell.kind {
@@ -721,6 +782,13 @@ impl State {
         match cell.kind {
             Kind::File | Kind::Folder { .. } => {
                 lines.push(describe_kind(tree, cell.node));
+                if tree.is_dir(cell.node)
+                    && let Some(gist) = &self.gist
+                    && let Some(kind) = gist.category(cell.node)
+                    && kind != Category::Other
+                {
+                    lines.push(format!("Mostly {}", kind.label().to_lowercase()));
+                }
                 if let Some(modified) = tree.modified(cell.node) {
                     lines.push(format!(
                         "Changed {} ({})",
@@ -742,21 +810,21 @@ impl State {
             }
         }
 
-        const WIDTH: f32 = 340.0;
+        let limit = (self.size.0 - 32.0).clamp(80.0, 340.0);
         let head = TextLayout::new(
             &title,
             &text_format(13.0, FontWeight::SEMI_BOLD).with_word_wrapping(WordWrapping::NoWrap),
-            WIDTH,
+            limit,
             24.0,
         );
         let body = TextLayout::new(
             &lines.join("\n"),
             &text_format(12.0, FontWeight::NORMAL),
-            WIDTH,
+            limit,
             200.0,
         );
         let (head_size, body_size) = (head.metrics(), body.metrics());
-        let width = head_size.width.max(body_size.width).min(WIDTH) + 24.0;
+        let width = head_size.width.max(body_size.width).min(limit) + 24.0;
         let height = head_size.height + body_size.height + 24.0;
         let left = if x + 18.0 + width > self.size.0 {
             (x - 12.0 - width).max(4.0)

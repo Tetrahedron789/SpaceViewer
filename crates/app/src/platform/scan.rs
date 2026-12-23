@@ -52,6 +52,8 @@ pub struct Outcome {
     pub denied: u64,
     /// Total and free bytes at the end of the scan, if a whole drive was scanned.
     pub volume: Option<(u64, u64)>,
+    /// Whether the files are on another computer.
+    pub remote: bool,
 }
 
 /// Scans everything below `path`, which should come from [`drives::normalize`].
@@ -98,6 +100,7 @@ pub fn scan(path: &str, fast: bool, progress: &Progress) -> Result<Outcome, Scan
         elapsed: start.elapsed(),
         denied: progress.denied.load(Ordering::Relaxed),
         volume: whole_drive.then(|| drives::usage(path)).flatten(),
+        remote: source.remote,
     })
 }
 
@@ -814,27 +817,55 @@ mod tests {
             println!("Skipped: not an administrator, or not NTFS.");
             return;
         }
-        let [fast, slow] = [true, false].map(|fast| {
-            let outcome = scan(&root, fast, &Progress::default()).unwrap();
-            let tree = &outcome.tree;
-            println!(
-                "{:?}: {} files, {} folders, {} bytes, {} denied, volume {:?}, {:?}",
-                outcome.method,
-                tree.file_count(NodeId::ROOT),
-                tree.dir_count(NodeId::ROOT),
-                tree.size(NodeId::ROOT, SizeMetric::Allocated),
-                outcome.denied,
-                outcome.volume,
-                outcome.elapsed,
-            );
-            outcome
-        });
-        assert_eq!(fast.method, Method::MasterFileTable);
-        assert_eq!(slow.method, Method::Folders);
-        let counts = [&fast, &slow].map(|o| f64::from(o.tree.file_count(NodeId::ROOT)));
-        assert!(
-            (counts[0] - counts[1]).abs() <= 0.02 * counts[1],
-            "{counts:?}"
+        let _ = process::enable_backup_privilege();
+        let start = Instant::now();
+        let whole = read_file_table(&root, &Progress::default()).unwrap();
+        println!(
+            "File table: {} files, {} folders, {} bytes in {:?}; the drive uses {:?}",
+            whole.file_count(NodeId::ROOT),
+            whole.dir_count(NodeId::ROOT),
+            whole.size(NodeId::ROOT, SizeMetric::Allocated),
+            start.elapsed(),
+            drives::usage(&root).map(|(total, free)| total - free),
         );
+        // Full of hard links, files that Windows compressed, and links to elsewhere.
+        for name in ["System32", "SystemApps"] {
+            let path = format!("{}\\{name}", std::env::var("SystemRoot").unwrap());
+            let start = Instant::now();
+            let part = scan(&path, false, &Progress::default()).unwrap().tree;
+            let folder = whole.find(&path).unwrap();
+            let (mut compared, mut different, mut missing) = (0, 0, 0);
+            for id in part.descendants(NodeId::ROOT) {
+                let path = part.path(id);
+                let Some(twin) = whole.find(&path) else {
+                    missing += 1;
+                    continue;
+                };
+                let either = |flag| part.has_flag(id, flag) || whole.has_flag(twin, flag);
+                if part.is_dir(id) || either(flags::HARDLINK) || either(flags::DENIED) {
+                    continue;
+                }
+                let sizes = |tree: &Tree, id| {
+                    [SizeMetric::Logical, SizeMetric::Allocated].map(|metric| tree.size(id, metric))
+                };
+                compared += 1;
+                if sizes(&part, id) != sizes(&whole, twin) {
+                    different += 1;
+                    if different <= 20 {
+                        let (walked, read) = (sizes(&part, id), sizes(&whole, twin));
+                        println!("  {path}: {walked:?} by folder, {read:?} by file table");
+                    }
+                }
+            }
+            println!(
+                "{path}: {} files by folder in {:?}, {} by file table; {compared} compared, \
+                 {different} different, {missing} missing",
+                part.file_count(NodeId::ROOT),
+                start.elapsed(),
+                whole.file_count(folder),
+            );
+            assert!(compared > 100);
+            assert!((different + missing) * 100 <= compared);
+        }
     }
 }

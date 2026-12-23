@@ -102,6 +102,7 @@ function Mouse($x, $y, $button = '', $times = 1) {
     }
     Start-Sleep -Milliseconds 250
 }
+function Aside { $b = $script:window.Current.BoundingRectangle; Mouse ($b.X + 400) ($b.Y + 14) }
 function Wheel($clicks) { [Native]::mouse_event(0x800, 0, 0, 120 * $clicks, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700 }
 function Keys($keys) { [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 350 }
 function Start-App($arguments, $title) {
@@ -164,7 +165,9 @@ try {
     Start-App "`"$root`""
     $map = Find 'treemap' 30
     Check 'the treemap appears' ([bool]$map)
-    Check 'the title names the folder' ($script:window.Current.Name -like '*Sample files - SpaceViewer')
+    $script:process.Refresh()
+    $title = $script:process.MainWindowTitle
+    Check "the title names the folder ($title, $($script:window.Current.Name))" ($title -like '*Sample files - SpaceViewer')
     Start-Sleep -Milliseconds 900
     Shot 'folder'
     $first = Text 'row-0'
@@ -172,12 +175,13 @@ try {
     Check "the status bar totals the scan ($(Text 'status-item'))" ((Text 'status-item') -like '1.9* GB in 19 files*')
 
     $r = $map.Current.BoundingRectangle
+    Mouse ($r.X + $r.Width * 0.1) ($r.Y + $r.Height * 0.3)
     Mouse ($r.X + $r.Width * 0.2) ($r.Y + $r.Height * 0.4)
     Start-Sleep -Milliseconds 700
     Shot 'hover'
     Check "hover names the item under the pointer ($(Text 'status-item'))" ((Text 'status-item') -like '*Sample files\*')
     Mouse ($r.X + $r.Width * 0.2) ($r.Y + $r.Height * 0.4) 'left'
-    Check 'a click shows the details' ([bool](Find 'details'))
+    Check "a click shows the details ($(Text 'detail-name'))" ((Text 'detail-name') -eq 'Holiday 2024.mp4')
     Shot 'selected'
     Mouse ($r.X + $r.Width * 0.2) ($r.Y + $r.Height * 0.4) 'right'
     Start-Sleep -Milliseconds 400
@@ -204,7 +208,14 @@ try {
     Keys '%{UP}'
     Check 'Alt+Up goes up' ([bool](Wait-Until { (Text 'row-0') -like 'Videos*' } 5))
 
-    # Lists and filter.
+    # Keyboard.
+    Mouse ($r.X + $r.Width * 0.2) ($r.Y + $r.Height * 0.4) 'left'
+    $before = Text 'detail-name'
+    Keys '{RIGHT}'
+    Check "the arrow keys move the selection ($before to $(Text 'detail-name'))" ((Text 'detail-name') -ne $before)
+
+    # Lists and filter. The status bar prefers what is under the pointer.
+    Aside
     Click (Find 'tab-largest')
     Check "largest files are listed ($(Text 'row-0'))" ([bool](Wait-Until { (Text 'row-0') -like 'Machine.vhdx, 510 MB*' } 8))
     Shot 'largest'
@@ -249,6 +260,14 @@ try {
     Keys '{F5}'
     Check 'F5 picks up outside changes' ([bool](Wait-Until { (Text 'status-item') -like '*in 14 files*' } 10))
 
+    # A small window.
+    [void][Native]::MoveWindow($script:process.MainWindowHandle, 60, 20, 660, 520, $true)
+    Start-Sleep -Milliseconds 900
+    Shot 'small'
+    Check 'the treemap stays visible in a small window' ((Find 'treemap').Current.BoundingRectangle.Width -gt 200)
+    [void][Native]::MoveWindow($script:process.MainWindowHandle, 60, 20, 1400, 820, $true)
+    Start-Sleep -Milliseconds 500
+
     # Dark theme.
     Click (Find 'settings')
     $theme = Find 'theme'
@@ -261,6 +280,19 @@ try {
     Shot 'dark'
     Stop-App
     Check 'settings are saved' ((Get-Content (Join-Path $env:SPACEVIEWER_DATA 'settings.json') -Raw) -match '"dark"')
+
+    # ---- a share has no Recycle Bin: nothing may be lost there ------------------------------------
+    $share = '\\localhost\' + $root.Substring(0, 1) + '$' + $root.Substring(2)
+    Start-App "`"$share`""
+    Check 'a network folder is scanned' ([bool](Find 'treemap' 30))
+    Click (Wait-Until { 0..8 | ForEach-Object { Find "row-$_" 1 } | Where-Object { $_.Current.Name -like 'Pictures*' } | Select-Object -First 1 })
+    Click (Find 'detail-recycle')
+    Start-Sleep -Milliseconds 700
+    Click (Find-Name 'Move to Recycle Bin' 5)
+    Check 'recycling on a share is refused' ([bool](Find-Name 'Pictures was not deleted' 15))
+    Check 'nothing on the share was deleted' ((Get-ChildItem -Recurse -File (Join-Path $root 'Pictures')).Count -eq 4)
+    Shot 'share'
+    Stop-App
 
     # ---- a whole drive --------------------------------------------------------------------------
     Start-App ''

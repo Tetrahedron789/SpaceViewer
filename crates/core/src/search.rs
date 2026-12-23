@@ -3,7 +3,7 @@
 //! Terms are separated by spaces and must all match; `"quoted text"` keeps spaces.
 //! * `report` - name contains the text, ignoring case
 //! * `*.iso`, `img_????.jpg` - whole-name wildcard when the term has `*` or `?`
-//! * `ext:mp4` or `ext:mp4,mkv` - extension
+//! * `ext:mp4` or `ext:mp4,mkv` - extension; `ext:""` finds files without one
 //! * `>100mb`, `<4kb`, `>=1.5gb`, `<=10`, also `size:>100mb` - size (binary units; b/k/kb/m/mb/g/gb/t/tb)
 //! * `type:video` - category, matched against the label or its singular
 //! * `older:1y`, `newer:30d` - last write age (d, w, m = 30 days, y = 365 days); unknown dates never match
@@ -76,7 +76,7 @@ impl Query {
         if text.is_empty() {
             return;
         }
-        if let Some(test) = parse_kind(text, bare) {
+        if let Some(test) = parse_kind(text, bare, word.quoted) {
             self.kinds.push(Term { exclude, test });
         } else if let Some(test) = parse_attribute(text, bare) {
             self.attributes.push(Term { exclude, test });
@@ -171,7 +171,10 @@ fn operand<'a>(text: &'a str, bare: usize, operator: &str) -> Option<&'a str> {
     (bare >= operator.len() && head.eq_ignore_ascii_case(operator)).then_some(tail)
 }
 
-fn parse_kind(text: &str, bare: usize) -> Option<Kind> {
+fn parse_kind(text: &str, bare: usize, quoted: bool) -> Option<Kind> {
+    if quoted && bare == text.len() && text == "ext:" {
+        return Some(Kind::Extensions(vec![String::new()]));
+    }
     let items = |list: &'static str| {
         operand(text, bare, list).map(|tail| {
             tail.split(',')
@@ -586,6 +589,8 @@ mod tests {
         assert!(hit("-\"my draft\"", "draft my", 1));
         assert!(!hit("\"ext:mp4\"", "a.mp4", 1));
         assert!(hit("ext:\"mp4\"", "a.mp4", 1));
+        assert!(hit("ext:\"\"", "README", 1) && hit("ext:\"\"", ".gitignore", 1));
+        assert!(!hit("ext:\"\"", "a.mp4", 1));
         assert!(!hit("\">1\"", "a", 5));
         assert!(hit("\"my *.txt\"", "My file.txt", 1));
     }

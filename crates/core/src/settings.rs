@@ -80,7 +80,7 @@ impl Default for Settings {
 
 impl Settings {
     pub const MAX_RECENT: usize = 8;
-    pub const PANE_RANGE: (f64, f64) = (260.0, 640.0);
+    pub const PANE_RANGE: (f64, f64) = (330.0, 640.0);
 
     /// Unreadable or partly invalid input falls back to defaults, field by field.
     pub fn from_json(text: &str) -> Self {
@@ -106,6 +106,20 @@ impl Settings {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("settings serialize")
+    }
+
+    /// What to store when `latest` was stored by somebody else since `base` was read: this
+    /// window's own changes on top of theirs.
+    pub fn rebase(&self, base: &Self, latest: &Self) -> Self {
+        let mine = serde_json::to_value(self).expect("settings serialize");
+        let base = serde_json::to_value(base).expect("settings serialize");
+        let mut merged = serde_json::to_value(latest).expect("settings serialize");
+        for (key, value) in mine.as_object().expect("settings are an object") {
+            if base[key] != *value {
+                merged[key] = value.clone();
+            }
+        }
+        serde_json::from_value(merged).expect("every field comes from valid settings")
     }
 
     pub fn remember(&mut self, path: &str) {
@@ -138,6 +152,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_changes_of_other_windows() {
+        let base = Settings::default();
+        let latest = Settings {
+            confirm_recycle: false,
+            theme: Theme::Light,
+            ..base.clone()
+        };
+        let mine = Settings {
+            theme: Theme::Dark,
+            pane_width: 400.0,
+            ..base.clone()
+        };
+        let merged = mine.rebase(&base, &latest);
+        assert_eq!(merged.theme, Theme::Dark);
+        assert_eq!(merged.pane_width, 400.0);
+        assert!(!merged.confirm_recycle);
+        assert_eq!(base.rebase(&base, &latest), latest);
+    }
 
     #[test]
     fn round_trips() {

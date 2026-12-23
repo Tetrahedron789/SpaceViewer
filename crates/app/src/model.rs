@@ -3,12 +3,14 @@
 use crate::platform::drives::Drive;
 use crate::platform::scan::{Method, Outcome};
 use spaceviewer_core::category::Category;
+use spaceviewer_core::gist::Gist;
 use spaceviewer_core::search::Matches;
 use spaceviewer_core::stats::ExtensionTotal;
 use spaceviewer_core::tree::flags;
 use spaceviewer_core::walk::{Progress, ScanError};
-use spaceviewer_core::{NodeId, Tree, format};
+use spaceviewer_core::{NodeId, SizeMetric, Tree, format};
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,8 @@ pub struct Document {
     pub denied: u64,
     /// Total and free bytes when the scan covers a whole volume.
     pub volume: Option<(u64, u64)>,
+    /// Whether the files are on another computer.
+    pub remote: bool,
 }
 
 impl Document {
@@ -45,6 +49,7 @@ impl Document {
             elapsed: outcome.elapsed,
             denied: outcome.denied,
             volume: outcome.volume,
+            remote: outcome.remote,
         }
     }
 }
@@ -62,19 +67,23 @@ pub struct Job {
     pub path: String,
     pub progress: Arc<Progress>,
     pub started: Instant,
-    /// Bytes in use on the volume, when scanning all of it.
-    pub expected: Option<u64>,
+    /// Bytes in use on the volume when scanning all of it, otherwise zero.
+    pub expected: Arc<AtomicU64>,
     pub target: Target,
 }
 
 pub struct Scanned {
     pub job: u64,
+    pub path: String,
     pub result: Result<Outcome, ScanError>,
 }
 
 /// Results of the background pass over the current view.
 #[derive(Default)]
 pub struct Analysis {
+    /// Only if the tree has changed since the last one.
+    pub gist: Option<Gist>,
+    pub gist_of: (u64, SizeMetric),
     pub request: u64,
     pub largest: Vec<NodeId>,
     pub types: Vec<ExtensionTotal>,
@@ -97,7 +106,6 @@ pub enum NoticeAction {
 #[derive(Clone, Debug)]
 pub struct Doomed {
     pub document: u64,
-    pub node: NodeId,
     pub path: String,
     pub name: String,
     pub summary: String,
@@ -120,6 +128,15 @@ impl Tab {
             Self::Contents => "contents",
             Self::Largest => "largest",
             Self::Types => "types",
+        }
+    }
+
+    pub fn label(self, filtered: bool) -> &'static str {
+        match self {
+            Self::Contents => "Contents",
+            Self::Largest if filtered => "Matches",
+            Self::Largest => "Largest files",
+            Self::Types => "Types",
         }
     }
 }
@@ -204,4 +221,31 @@ pub fn describe_kind(tree: &Tree, node: NodeId) -> String {
         text.push_str(", compressed");
     }
     text
+}
+
+/// Keeps the process alive until work that must not stop halfway is done.
+pub mod work {
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    static RUNNING: Mutex<usize> = Mutex::new(0);
+    static FINISHED: Condvar = Condvar::new();
+
+    pub struct Work(());
+
+    pub fn begin() -> Work {
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Work(())
+    }
+
+    impl Drop for Work {
+        fn drop(&mut self) {
+            *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+            FINISHED.notify_all();
+        }
+    }
+
+    pub fn finish() {
+        let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(FINISHED.wait_while(running, |running| *running > 0));
+    }
 }

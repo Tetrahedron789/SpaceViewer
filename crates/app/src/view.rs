@@ -8,6 +8,7 @@ use crate::platform::scan::Method;
 use spaceviewer_core::category::{self, Rgb};
 use spaceviewer_core::settings::{ColorMode, Density, Theme};
 use spaceviewer_core::stats;
+use spaceviewer_core::tree::flags;
 use spaceviewer_core::{NodeId, SizeMetric, format};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -89,7 +90,7 @@ pub fn node_menu(
     items.push(MenuItem::separator("edit"));
     items.push(item(Action::CopyPath, "Copy path"));
     items.push(item(Action::Properties, "Properties"));
-    if is_dir {
+    if is_dir && !tree.has_flag(node, flags::REPARSE) {
         items.push(item(Action::Rescan, "Rescan this folder"));
     }
     if node != NodeId::ROOT {
@@ -115,25 +116,34 @@ impl SpaceViewer {
         context.window_visuals(self.visuals());
         context.on_color_scheme(context.callback(Message::ColorScheme));
         context.on_window_placement(context.callback(Message::Placed));
+        context.on_window_size(context.callback(Message::Resized));
         let sender = context.sender();
         context.use_effect("ready", (), move || {
             _ = sender.send(Message::Ready);
             None
         });
 
-        let scanning_all = self
-            .job
-            .as_ref()
-            .is_some_and(|job| matches!(job.target, Target::Replace { .. }));
+        let replacing = self.job.as_ref().filter(|_| self.replacing());
         let (key, page) = if self.show_settings {
             ("settings", self.settings_page(context))
-        } else if let Some(job) = self.job.as_ref().filter(|_| scanning_all) {
+        } else if let Some(job) = replacing {
             ("scanning", self.scanning_page(job, context))
         } else if let Some(document) = &self.document {
             ("document", self.document_page(document, context))
         } else {
             ("home", self.home_page(context))
         };
+        let map = self.map.clone();
+        let shown = self.document.as_ref().map(|document| document.id);
+        let cancel = self.cancel_button.clone();
+        context.use_effect("focus", (key, shown), move || {
+            match key {
+                "document" => map.focus(),
+                "scanning" => _ = cancel.request_focus(),
+                _ => {}
+            }
+            None
+        });
 
         let mut rows = vec![
             keyed("title", self.title_bar(key == "document", context)),
@@ -155,7 +165,7 @@ impl SpaceViewer {
                 DragDropAction::new(DragDropOperation::Link).caption("Scan this folder"),
             ))
             .on_drop(context.callback(Message::Dropped))
-            .on_preview_key_down(self.shortcuts(context))
+            .on_preview_key_down(self.shortcuts(key == "document", context))
             .content(root)
             .into()
     }
@@ -186,10 +196,14 @@ impl SpaceViewer {
         }
     }
 
-    fn shortcuts(&self, context: &ViewContext<Self>) -> RoutedCallback<KeyEventInfo> {
+    fn shortcuts(
+        &self,
+        document_shown: bool,
+        context: &ViewContext<Self>,
+    ) -> RoutedCallback<KeyEventInfo> {
         const F5: VirtualKey = VirtualKey(0x74);
         let forward = context.forward();
-        let page_keys = !self.show_settings && self.doomed.is_none();
+        let page_keys = document_shown && self.doomed.is_none();
         RoutedCallback::new(move |info: KeyEventInfo| {
             let alt = info.modifiers == InputModifiers::ALT;
             let control = info.modifiers == InputModifiers::CONTROL;
@@ -400,6 +414,7 @@ impl SpaceViewer {
                                 )),
                                 Button::new()
                                     .automation_id("elevate")
+                                    .is_enabled(self.busy.is_none())
                                     .grid_column(1)
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .on_click(context.callback(|()| Message::Elevate))
@@ -469,6 +484,7 @@ impl SpaceViewer {
                         faint(format::duration(job.started.elapsed()))
                             .vertical_alignment(VerticalAlignment::Center),
                         Button::new()
+                            .element_ref(&self.cancel_button)
                             .automation_id("cancel-scan")
                             .grid_column(1)
                             .on_click(context.callback(|()| Message::CancelScan))
@@ -504,10 +520,7 @@ impl SpaceViewer {
         let mut body = vec![keyed("map", surface)];
         let mut columns = vec![GridLength::STAR];
         if self.settings.show_pane {
-            columns.extend([
-                GridLength::Auto,
-                GridLength::Pixel(self.settings.pane_width),
-            ]);
+            columns.extend([GridLength::Auto, GridLength::Pixel(self.shown_pane_width())]);
             body.push(keyed("grip", self.pane_grip(context)));
             body.push(keyed(
                 "pane",
@@ -566,6 +579,7 @@ impl SpaceViewer {
             tree: Arc::clone(&document.tree),
             revision: self.lists_revision,
             view: self.history.current(),
+            filter_run: self.filter_run,
             metric: self.settings.metric,
             color_mode: self.settings.color_mode,
             dark: self.dark,
@@ -660,7 +674,11 @@ impl SpaceViewer {
     fn breadcrumb(&self, document: &Document, context: &ViewContext<Self>) -> View {
         let tree = read(&document.tree);
         let chain = tree.ancestry(self.history.current());
-        let hidden = chain.len().saturating_sub(CRUMBS);
+        // What the buttons on both sides leave, and what each enclosing folder may take of it.
+        let room = self.width - 420.0;
+        let last_width = (room - 60.0).clamp(80.0, 260.0);
+        let enclosing = ((room - last_width - 60.0) / 180.0).max(0.0) as usize;
+        let hidden = chain.len().saturating_sub(1 + enclosing.min(CRUMBS - 1));
         let mut parts = Vec::new();
         if hidden > 0 {
             let items: Vec<_> = chain[..hidden]
@@ -706,7 +724,7 @@ impl SpaceViewer {
                     .content(
                         TextBlock::new()
                             .text(tree.name(node))
-                            .max_width(if last { 260.0 } else { 150.0 })
+                            .max_width(if last { last_width } else { 150.0 })
                             .font_weight(if last {
                                 FontWeight::SEMI_BOLD
                             } else {
@@ -798,7 +816,7 @@ impl SpaceViewer {
         let entries: Vec<(String, Rgb)> = match self.settings.color_mode {
             ColorMode::Kind => stats::categories(&self.types)
                 .into_iter()
-                .take(7)
+                .take(((self.width - 26.0) / 140.0).clamp(1.0, 7.0) as usize)
                 .map(|total| {
                     (
                         format!("{}  {}", total.category.label(), format::bytes(total.bytes)),
@@ -838,33 +856,35 @@ impl SpaceViewer {
     fn status(&self, document: &Document) -> Grid {
         let tree = read(&document.tree);
         let metric = self.settings.metric;
-        let shown = self.hover.or(self.selected);
-        let left = match shown.filter(|&node| !tree.is_removed(node)) {
-            Some(node) => format!(
-                "{}   {}",
-                tree.path(node),
-                format::bytes(tree.size(node, metric))
-            ),
-            None => {
-                let view = self.history.current();
-                match &self.matches {
-                    Some(matches) => format!(
-                        "{} match, {}",
-                        plural(matches.files.into(), "file", "files"),
-                        format::bytes(matches.bytes)
-                    ),
-                    None => format!(
-                        "{} in {}",
-                        format::bytes(tree.size(view, metric)),
-                        describe_kind(&tree, view)
-                    ),
-                }
-            }
+        let live = |node: &NodeId| !tree.is_removed(*node);
+        let item = |node: NodeId| {
+            let size = format::bytes(tree.size(node, metric));
+            format!("{}   {size}", tree.path(node))
+        };
+        // The side pane shows the selection as well, but nothing else sums up a filter.
+        let left = if let Some(node) = self.hover.filter(live) {
+            item(node)
+        } else if let Some(matches) = &self.matches {
+            let one = matches.files == 1;
+            format!(
+                "{} {}, {}",
+                plural(matches.files.into(), "file", "files"),
+                if one { "matches" } else { "match" },
+                format::bytes(matches.bytes)
+            )
+        } else if let Some(node) = self.selected.filter(live) {
+            item(node)
+        } else {
+            let view = self.history.current();
+            format!(
+                "{} in {}",
+                format::bytes(tree.size(view, metric)),
+                describe_kind(&tree, view)
+            )
         };
         let right = if let Some(job) = &self.job {
             format!(
-                "Rescanning {}: {}",
-                job.path,
+                "Rescanning: {}",
                 plural(job.progress.files.load(Ordering::Relaxed), "file", "files")
             )
         } else {
@@ -923,6 +943,8 @@ impl SpaceViewer {
             ToggleSwitch::new()
                 .automation_id(id)
                 .automation_name(name)
+                // Without the space for a long label, the switches line up on the right.
+                .min_width(0.0)
                 .is_on(on)
                 .on_toggled(change)
                 .into()

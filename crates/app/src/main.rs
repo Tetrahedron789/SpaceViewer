@@ -18,7 +18,9 @@ fn main() {
     // Explorer and our own elevated restart pass a folder to scan.
     let initial = std::env::args().nth(1).filter(|path| !path.is_empty());
     let launch = app::Launch { initial };
-    if let Err(error) = windows_reactor::App::run_component::<app::SpaceViewer>(launch) {
+    let result = windows_reactor::App::run_component::<app::SpaceViewer>(launch);
+    model::work::finish();
+    if let Err(error) = result {
         platform::process::fatal(&format!("SpaceViewer could not start.\n\n{error}"));
         std::process::exit(1);
     }

@@ -24,6 +24,8 @@ pub struct PaneInput {
     /// Changes whenever any list or the tree itself does.
     pub revision: u64,
     pub view: NodeId,
+    /// Which filter `largest` belongs to; a new one starts at the top of the list.
+    pub filter_run: u64,
     pub metric: SizeMetric,
     pub color_mode: ColorMode,
     pub dark: bool,
@@ -42,6 +44,7 @@ impl PartialEq for PaneInput {
         Arc::ptr_eq(&self.tree, &other.tree)
             && self.revision == other.revision
             && self.view == other.view
+            && self.filter_run == other.filter_run
             && self.metric == other.metric
             && self.color_mode == other.color_mode
             && self.dark == other.dark
@@ -64,33 +67,24 @@ impl Component for Pane {
     }
 
     fn view(&self, input: &PaneInput, _: &mut ViewContext<Self>) -> View {
-        let tab = |tab: Tab, label: &str| {
+        let filtered = input.filtered;
+        let tab = |tab: Tab| {
             keyed(
                 tab.key(),
                 SelectorBarItem::new()
                     .automation_id(format!("tab-{}", tab.key()))
-                    .text(label)
+                    .text(tab.label(filtered))
                     .is_selected(input.tab == tab),
             )
         };
         let on_event = input.on_event.clone();
         let tabs = SelectorBar::new()
-            .keyed_items([
-                tab(Tab::Contents, "Contents"),
-                tab(
-                    Tab::Largest,
-                    if input.filtered {
-                        "Matches"
-                    } else {
-                        "Largest files"
-                    },
-                ),
-                tab(Tab::Types, "Types"),
-            ])
-            .on_selection_changed(move |key: Option<Rc<str>>| {
+            .keyed_items(Tab::ALL.map(tab))
+            // The payload is the text of the item, not its key.
+            .on_selection_changed(move |label: Option<Rc<str>>| {
                 let picked = Tab::ALL
                     .into_iter()
-                    .find(|tab| Some(tab.key()) == key.as_deref());
+                    .find(|tab| Some(tab.label(filtered)) == label.as_deref());
                 if let Some(tab) = picked {
                     on_event.call(PaneEvent::Tab(tab));
                 }
@@ -128,9 +122,10 @@ impl Component for Pane {
             keyed("tabs", tabs),
             keyed(
                 "list",
-                Grid::new()
-                    .grid_row(1)
-                    .keyed_children([keyed(input.tab.key(), body)]),
+                Grid::new().grid_row(1).keyed_children([keyed(
+                    format!("{}-{}-{}", input.tab.key(), input.view.0, input.filter_run),
+                    body,
+                )]),
             ),
         ];
         if let Some(details) = details(input) {

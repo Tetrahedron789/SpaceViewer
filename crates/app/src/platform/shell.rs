@@ -1,34 +1,45 @@
 //! Actions carried out by the Windows shell: opening, showing, copying and deleting.
 
-use super::{describe, plain, verbatim};
+use super::drives::DriveKind;
+use super::{describe, plain, process, verbatim};
+use std::io::ErrorKind;
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    E_ABORT, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
     GlobalFree, HANDLE, HWND,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Variant::{
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4,
+};
 use windows::Win32::UI::Shell::{
     COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_CANCELLED, COPYENGINE_E_PATH_NOT_FOUND_SRC,
-    COPYENGINE_E_SHARING_VIOLATION_SRC, COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_USER_IGNORED,
-    FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
-    FOFX_RECYCLEONDELETE, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-    FOLDERID_ProgramFilesX86, FOLDERID_UserProfiles, FOLDERID_Windows, FileOperation,
-    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILFree,
-    IShellItem, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
-    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
-    SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
+    COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_SHARING_VIOLATION_SRC,
+    COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_USER_IGNORED, CSIDL_DESKTOP, FOF_ALLOWUNDO,
+    FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FOLDERID_Profile,
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_UserProfiles,
+    FOLDERID_Windows, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, ILFree, IShellBrowser, IShellDispatch2, IShellFolderViewDual,
+    IShellItem, IShellWindows, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_NOASYNC, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, SID_STopLevelBrowser, SVGIO_BACKGROUND,
+    SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellWindows, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, Ref, Result as WinResult, implement_decl};
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
+use windows::core::{
+    BSTR, GUID, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result as WinResult, implement_decl,
+};
 
 /// Keeps COM available on this thread, which becomes a single-threaded apartment unless it
 /// already is something else.
@@ -110,10 +121,103 @@ fn check_path(path: &str) -> Result<(), String> {
     }
 }
 
-/// Opens a file or folder as a double-click would.
+/// Opens a file or folder as a double-click would, and never lends a file the administrator
+/// rights of this process.
 pub fn open(path: &str) -> Result<(), String> {
     check_path(path)?;
-    launch(&Launch::new(path)).map(drop)
+    let is_dir = || std::fs::metadata(verbatim(path)).is_ok_and(|data| data.is_dir());
+    if process::is_elevated() && !is_dir() {
+        open_from_desktop(path)
+    } else {
+        launch(&Launch::new(path)).map(drop)
+    }
+}
+
+/// Opens a file with the rights that the desktop has.
+fn open_from_desktop(path: &str) -> Result<(), String> {
+    const PATIENCE: Duration = Duration::from_millis(500);
+    let (sender, receiver) = mpsc::channel();
+    let path = path.to_owned();
+    // If there is no thread, the sender is dropped, which counts as a failure below.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = sender.send(launch_from_desktop(&path));
+    });
+    match receiver.recv_timeout(PATIENCE) {
+        // Explorer only answers once the user has dealt with any prompt about the file.
+        Ok(Ok(())) | Err(RecvTimeoutError::Timeout) => Ok(()),
+        Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+            Err("It was not opened because it would run as administrator. \
+                 Use \"Show in File Explorer\" and open it from there instead."
+                .into())
+        }
+    }
+}
+
+/// Has the process that shows the desktop, which is not elevated, start a file.
+fn launch_from_desktop(path: &str) -> WinResult<()> {
+    let folder = Path::new(path).parent().and_then(Path::to_str);
+    let (file, folder, empty) = (
+        BSTR::from(path),
+        BSTR::from(folder.unwrap_or_default()),
+        BSTR::new(),
+    );
+    let _apartment = Apartment::enter();
+    let mut window = 0;
+    // SAFETY: COM is initialised, and all arguments are valid for the calls.
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let desktop = windows.FindWindowSW(
+            &number(CSIDL_DESKTOP as i32),
+            &VARIANT::default(),
+            SWC_DESKTOP,
+            &mut window,
+            SWFO_NEEDDISPATCH,
+        )?;
+        let browser: IShellBrowser = desktop
+            .cast::<IServiceProvider>()?
+            .QueryService(&SID_STopLevelBrowser)?;
+        let background: IDispatch = browser
+            .QueryActiveShellView()?
+            .GetItemObject(SVGIO_BACKGROUND)?;
+        let view: IShellFolderViewDual = background.cast()?;
+        let shell: IShellDispatch2 = view.Application()?.cast()?;
+        // Otherwise the program would open behind this one.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        shell.ShellExecute(
+            &file,
+            &text(&empty),
+            &text(&folder),
+            &text(&empty),
+            &number(SW_SHOWNORMAL.0),
+        )
+    }
+}
+
+fn number(value: i32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_I4,
+                Anonymous: VARIANT_0_0_0 { lVal: value },
+                ..Default::default()
+            }),
+        },
+    }
+}
+
+/// Only valid as long as `value`, which keeps owning the string.
+fn text(value: &BSTR) -> VARIANT {
+    // SAFETY: `ManuallyDrop` keeps the second owner from freeing the string.
+    let value = ManuallyDrop::new(unsafe { BSTR::from_raw(value.as_ptr()) });
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BSTR,
+                Anonymous: VARIANT_0_0_0 { bstrVal: value },
+                ..Default::default()
+            }),
+        },
+    }
 }
 
 /// Shows an item selected in its folder in File Explorer.
@@ -205,8 +309,13 @@ pub enum Disposed {
     Cancelled,
 }
 
-/// Deletes a file or folder without asking again, except when something cannot be recycled.
-/// Refuses everything that [`protection`] covers.
+const NOT_RECYCLABLE: &str =
+    "This cannot be moved to the Recycle Bin. Use Delete permanently instead.";
+
+/// Deletes a file or folder without asking again. Refuses everything that [`protection`] covers.
+///
+/// What was to be recycled is only ever deleted permanently if the user agrees to that when
+/// Windows asks, for example because it is too large for the Recycle Bin.
 ///
 /// Blocks until finished and shows progress and problems in windows owned by `owner`, so call
 /// it on a thread of its own. After an error, part of a folder may be gone.
@@ -215,41 +324,78 @@ pub fn dispose(path: &str, how: Disposal, owner: isize) -> Result<Disposed, Stri
         return Err(reason.into());
     }
     check_path(path)?;
+    if how == Disposal::Recycle && is_remote(path) {
+        return Err(NOT_RECYCLABLE.into());
+    }
     let _apartment = Apartment::enter();
     let log = Arc::new(Mutex::new(Log::default()));
-    let (result, aborted) =
-        delete(path, how, owner, &log).map_err(|error| describe(error.code()))?;
+    let result = delete(path, how, owner, &log);
+    let log = *log.lock().unwrap_or_else(PoisonError::into_inner);
+    let failure = log
+        .failure
+        .or(result.as_ref().err().map(|error| error.code()));
+    let aborted = result.unwrap_or(false) || failure.is_some_and(is_cancellation);
 
-    // Whether the item is still there is the best evidence.
-    if std::fs::symlink_metadata(verbatim(path)).is_err() {
-        return Ok(Disposed::Done);
+    // Whether the item is still there is the best evidence, unless its drive went away.
+    let finished = failure.is_none() && !aborted;
+    if is_missing(path) && (finished || is_parent_available(path)) {
+        return if log.nuked {
+            Err("Windows deleted it permanently instead of moving it to the Recycle Bin.".into())
+        } else {
+            Ok(Disposed::Done)
+        };
     }
-    let Log { deleted, failure } = *log.lock().unwrap_or_else(PoisonError::into_inner);
     let failure = failure
-        .or(result.err().map(|error| error.code()))
         .filter(|&code| !is_cancellation(code))
         .map(describe_failure);
     match failure {
-        Some(reason) if deleted > 0 => Err(format!("Only part of it was deleted. {reason}")),
+        Some(reason) if log.deleted > 0 => Err(format!("Only part of it was deleted. {reason}")),
         Some(reason) => Err(reason),
-        None if deleted > 0 => Err("Only part of it was deleted.".into()),
+        None if log.deleted > 0 => Err("Only part of it was deleted.".into()),
         None if aborted => Ok(Disposed::Cancelled),
         None => Err("Windows did not delete it.".into()),
     }
 }
 
-/// Returns the overall result and whether anything was skipped or cancelled.
-fn delete(
-    path: &str,
-    how: Disposal,
-    owner: isize,
-    log: &Arc<Mutex<Log>>,
-) -> WinResult<(WinResult<()>, bool)> {
+/// Whether an item is on another computer. Windows has no Recycle Bin there, and deletes for
+/// good without the warning it was told to give.
+fn is_remote(path: &str) -> bool {
+    let real = resolve(path).unwrap_or_else(|| plain(path));
+    is_share(&real)
+        || real
+            .get(..3)
+            .is_some_and(|root| DriveKind::of(root) == Some(DriveKind::Network))
+}
+
+/// Whether a path without the verbatim prefix names a server rather than something local.
+fn is_share(path: &str) -> bool {
+    path.strip_prefix(r"\\")
+        .is_some_and(|rest| !rest.starts_with(r"?\") && !rest.starts_with(r".\"))
+}
+
+fn is_missing(path: &str) -> bool {
+    std::fs::symlink_metadata(verbatim(path))
+        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+fn is_parent_available(path: &str) -> bool {
+    Path::new(&verbatim(path))
+        .parent()
+        .is_some_and(|parent| std::fs::metadata(parent).is_ok())
+}
+
+/// Returns whether anything was skipped or cancelled.
+fn delete(path: &str, how: Disposal, owner: isize, log: &Arc<Mutex<Log>>) -> WinResult<bool> {
     let mut flags = FOF_NOCONFIRMATION | FOF_NO_CONNECTED_ELEMENTS;
     if how == Disposal::Recycle {
-        flags |= FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
+        // Adding FOFX_RECYCLEONDELETE may do away with the warning.
+        flags |= FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
     }
-    let sink: IFileOperationProgressSink = Sink(Arc::clone(log)).into();
+    let sink: IFileOperationProgressSink = Sink {
+        how,
+        log: Arc::clone(log),
+    }
+    .into();
     // SAFETY: COM is initialised, and all arguments are valid for the calls.
     unsafe {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
@@ -259,9 +405,8 @@ fn delete(
         }
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         operation.DeleteItem(&item, &sink)?;
-        let result = operation.PerformOperations();
-        let aborted = operation.GetAnyOperationsAborted()?.as_bool();
-        Ok((result, aborted))
+        operation.PerformOperations()?;
+        Ok(operation.GetAnyOperationsAborted()?.as_bool())
     }
 }
 
@@ -277,6 +422,7 @@ fn is_cancellation(code: HRESULT) -> bool {
 /// The shell's own error codes come without a description.
 fn describe_failure(code: HRESULT) -> String {
     describe(match code {
+        COPYENGINE_E_RECYCLE_BIN_NOT_FOUND => return NOT_RECYCLABLE.into(),
         COPYENGINE_E_ACCESS_DENIED_SRC => ERROR_ACCESS_DENIED.to_hresult(),
         COPYENGINE_E_SHARING_VIOLATION_SRC => ERROR_SHARING_VIOLATION.to_hresult(),
         COPYENGINE_E_PATH_NOT_FOUND_SRC => ERROR_FILE_NOT_FOUND.to_hresult(),
@@ -289,9 +435,16 @@ fn describe_failure(code: HRESULT) -> String {
 struct Log {
     deleted: u64,
     failure: Option<HRESULT>,
+    /// Windows undertook to recycle the item, or else to ask.
+    recyclable: bool,
+    /// Something is gone for good although Windows never undertook that.
+    nuked: bool,
 }
 
-struct Sink(Arc<Mutex<Log>>);
+struct Sink {
+    how: Disposal,
+    log: Arc<Mutex<Log>>,
+}
 
 implement_decl! {
     impl Sink as Sink_Impl: [IFileOperationProgressSink]
@@ -301,12 +454,25 @@ type Item<'a> = Ref<'a, IShellItem>;
 
 #[rustfmt::skip]
 impl IFileOperationProgressSink_Impl for Sink_Impl {
-    fn PostDeleteItem(&self, _: u32, _: Item, result: HRESULT, _: Item) -> WinResult<()> {
-        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    fn PreDeleteItem(&self, flags: u32, _: Item) -> WinResult<()> {
+        if self.how == Disposal::Recycle {
+            let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+            if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+                log.failure.get_or_insert(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND);
+                return Err(E_ABORT.into());
+            }
+            log.recyclable = true;
+        }
+        Ok(())
+    }
+
+    fn PostDeleteItem(&self, _: u32, _: Item, result: HRESULT, recycled: Item) -> WinResult<()> {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         if result.is_err() {
             log.failure.get_or_insert(result);
         } else if result != COPYENGINE_S_USER_IGNORED {
             log.deleted += 1;
+            log.nuked |= self.how == Disposal::Recycle && recycled.is_none() && !log.recyclable;
         }
         Ok(())
     }
@@ -319,7 +485,6 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn PostMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> WinResult<()> { Ok(()) }
     fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> WinResult<()> { Ok(()) }
     fn PostCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> WinResult<()> { Ok(()) }
-    fn PreDeleteItem(&self, _: u32, _: Item) -> WinResult<()> { Ok(()) }
     fn PreNewItem(&self, _: u32, _: Item, _: &PCWSTR) -> WinResult<()> { Ok(()) }
     fn PostNewItem(&self, _: u32, _: Item, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Item) -> WinResult<()> { Ok(()) }
     fn UpdateProgress(&self, _: u32, _: u32) -> WinResult<()> { Ok(()) }
@@ -332,9 +497,37 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 pub fn protection(path: &str) -> Option<&'static str> {
     static PLACES: OnceLock<Places> = OnceLock::new();
     let places = PLACES.get_or_init(Places::locate);
-    places
-        .protection(path)
-        .or_else(|| places.protection(&resolve(path)?))
+    let check = |path: &str| {
+        let boots = || is_on_boot_partition(path).then_some(STARTUP);
+        places.protection(path).or_else(boots)
+    };
+    check(path).or_else(|| check(&resolve(path)?))
+}
+
+const STARTUP: &str = "Windows needs this to start.";
+
+/// Whether an item belongs to what starts Windows from a partition of its own. Installation
+/// media look the same, but those are removable and may be cleared.
+fn is_on_boot_partition(path: &str) -> bool {
+    boot_evidence(path).is_some_and(|(root, evidence)| {
+        DriveKind::of(&root) == Some(DriveKind::Fixed)
+            && evidence
+                .iter()
+                .any(|file| std::fs::symlink_metadata(verbatim(&format!("{root}{file}"))).is_ok())
+    })
+}
+
+/// If `path` is in a folder that boot partitions have, the root of its drive and the items of
+/// which one is there if this is such a partition.
+fn boot_evidence(path: &str) -> Option<(String, &'static [&'static str])> {
+    let path = fold(path);
+    let (drive, rest) = split_drive(&path)?;
+    let evidence: &[_] = match rest.split('\\').next()? {
+        "efi" => &[r"EFI\Microsoft\Boot"],
+        "boot" => &["bootmgr", r"Boot\BCD"],
+        _ => return None,
+    };
+    Some((format!("{drive}\\"), evidence))
 }
 
 /// The path with short names, links and substituted drives resolved, except that a link at the
@@ -365,6 +558,11 @@ fn fold(path: &str) -> String {
     plain(&path.replace('/', "\\"))
         .trim_end_matches(['\\', '.', ' '])
         .to_lowercase()
+}
+
+/// Splits a result of [`fold`] into a drive like `c:` and what follows its root.
+fn split_drive(path: &str) -> Option<(&str, &str)> {
+    path.split_once('\\').filter(|(drive, _)| drive.len() == 2)
 }
 
 /// Both must be results of [`fold`].
@@ -409,26 +607,41 @@ impl Places {
     }
 
     fn protection(&self, path: &str) -> Option<&'static str> {
-        const STARTUP: &str = "Windows needs this to start.";
         let path = fold(path);
+        self.check(&path)
+            .or_else(|| self.check(&self.behind_admin_share(&path)?))
+    }
+
+    /// The path that something in an administrative share like `\\server\c$` has on the server,
+    /// whose folders are taken to be where they are on this computer.
+    fn behind_admin_share(&self, path: &str) -> Option<String> {
+        let (_, path) = path.strip_prefix(r"\\")?.split_once('\\')?;
+        let (share, rest) = path.split_once('\\')?;
+        match share.strip_suffix('$')? {
+            "admin" => Some(format!(r"{}\{rest}", self.windows.first()?)),
+            drive if drive.len() == 1 => Some(format!(r"{drive}:\{rest}")),
+            _ => None,
+        }
+    }
+
+    /// `path` must be a result of [`fold`].
+    fn check(&self, path: &str) -> Option<&'static str> {
         // `c:`, `\\server` and `\\server\share`.
         let parts = path.split('\\').count();
         if parts < 2 || (path.starts_with(r"\\") && parts < 5) {
             return Some("A whole drive cannot be deleted.");
         }
-        if self.windows.iter().any(|folder| is_within(&path, folder)) {
+        if self.windows.iter().any(|folder| is_within(path, folder)) {
             return Some("This is part of Windows.");
         }
-        if self.containers.contains(&path) {
+        if self.containers.iter().any(|folder| folder == path) {
             return Some("Windows needs this folder. You can delete items inside it instead.");
         }
         let mut important = self.windows.iter().chain(&self.containers);
-        if important.any(|folder| is_within(folder, &path)) {
+        if important.any(|folder| is_within(folder, path)) {
             return Some("This contains folders that Windows needs.");
         }
-        let (drive, rest) = path
-            .split_once('\\')
-            .filter(|(drive, _)| drive.len() == 2)?;
+        let (drive, rest) = split_drive(path)?;
         let (top, below) = rest.split_once('\\').unwrap_or((rest, ""));
         // Ignores the name of an alternate data stream.
         match top.split(':').next().unwrap_or(top) {
@@ -511,6 +724,18 @@ mod tests {
             r"C:\bootmgr",
             r"C:\Boot\BCD",
             r"C:\Recovery",
+            r"\\pc\c$",
+            r"\\pc\C$\Windows",
+            r"\\pc\c$\Windows\System32\",
+            r"\\?\UNC\pc\c$\Windows",
+            r"\\pc\c$\Program Files",
+            r"\\pc\c$\Users",
+            r"\\pc\c$\pagefile.sys",
+            r"\\pc\e$\pagefile.sys",
+            r"\\pc\c$\Boot\BCD",
+            r"\\pc\d$\Profiles",
+            r"\\pc\ADMIN$",
+            r"\\pc\admin$\System32",
         ] {
             assert!(places.protection(path).is_some(), "{path}");
         }
@@ -525,10 +750,63 @@ mod tests {
             r"D:\$Recycle.Bin\S-1-5-21\$R1.zip",
             r"C:\$WINDOWS.~BT",
             r"\\server\share\folder",
+            r"\\server\share\Windows",
+            r"\\server\c\Windows",
+            r"\\server\data$\Windows",
+            r"\\pc\c$\Users\Other",
+            r"\\pc\c$\Games\pagefile.sys",
+            r"\\pc\d$\Boot",
+            r"\\pc\c$\Windows.old",
             r"D:\Profiles\you",
         ] {
             assert_eq!(places.protection(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn recognizes_folders_of_boot_partitions() {
+        for path in [r"S:\EFI", r"s:\efi\Microsoft\Boot\bootmgfw.efi", "S:/EFI/"] {
+            let (root, evidence) = boot_evidence(path).unwrap();
+            assert_eq!((&*root, evidence.len()), (r"s:\", 1), "{path}");
+        }
+        for path in [r"\\?\S:\Boot", r"S:\boot\BCD"] {
+            let (root, evidence) = boot_evidence(path).unwrap();
+            assert_eq!((&*root, evidence.len()), (r"s:\", 2), "{path}");
+        }
+        for path in [
+            "S:\\",
+            r"S:\Bootcamp",
+            r"S:\a\EFI",
+            r"\\server\share\EFI",
+            "",
+        ] {
+            assert!(boot_evidence(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn tells_shares_from_local_paths() {
+        for path in [
+            r"\\server\share\a",
+            r"\\localhost\c$\a",
+            r"\\?\UNC\server\share\a",
+        ] {
+            assert!(is_share(&plain(path)), "{path}");
+        }
+        let volume = r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\a";
+        for path in [r"C:\a", r"\\?\C:\a", r"\\.\C:\a", volume] {
+            assert!(!is_share(&plain(path)), "{path}");
+        }
+        assert!(!is_remote(&std::env::var("SystemRoot").unwrap()));
+    }
+
+    #[test]
+    fn a_lost_drive_is_not_a_deletion() {
+        let root = std::env::var("SystemRoot").unwrap();
+        assert!(!is_missing(&root) && is_parent_available(&root));
+        let missing = format!(r"{root}\does-not-exist");
+        assert!(is_missing(&missing) && is_parent_available(&missing));
+        assert!(!is_parent_available(&format!(r"{missing}\a")));
     }
 
     #[test]

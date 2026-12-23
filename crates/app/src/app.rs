@@ -3,16 +3,18 @@
 use crate::map::{Extra, Map, MapEvent, Style};
 use crate::model::*;
 use crate::platform::{drives, process, scan, shell, store};
+use spaceviewer_core::gist::Gist;
 use spaceviewer_core::nav::History;
 use spaceviewer_core::search::{Matches, Query};
 use spaceviewer_core::settings::{ColorMode, Density, Placement, Settings, Theme};
 use spaceviewer_core::stats::{self, ExtensionTotal};
+use spaceviewer_core::tree::{Remap, flags};
 use spaceviewer_core::walk::{Progress, ScanError};
-use spaceviewer_core::{NodeId, SizeMetric, export, format};
-use std::path::PathBuf;
+use spaceviewer_core::{NodeId, SizeMetric, Tree, export, format};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows_pickers::{FolderPicker, SaveFilePicker};
 use windows_reactor::*;
@@ -21,6 +23,7 @@ const TICK: Duration = Duration::from_millis(120);
 const SAVE_DELAY: Duration = Duration::from_millis(700);
 const FILTER_DELAY: Duration = Duration::from_millis(180);
 const LARGEST: usize = 500;
+const RECYCLE_BIN: &str = "$Recycle.Bin";
 
 #[derive(Clone, PartialEq)]
 pub struct Launch {
@@ -37,6 +40,7 @@ pub enum Message {
     Tick,
     Scanned(Box<Scanned>),
     BinScanned(u64, Option<Box<scan::Outcome>>),
+    Usage(u64, Option<(u64, u64)>),
     CancelScan,
     Home,
     Map(MapEvent),
@@ -52,6 +56,7 @@ pub enum Message {
     Row(NodeId),
     PickType(String),
     Act(Action, NodeId),
+    Vetted(Box<Doomed>, Option<&'static str>),
     ConfirmClosed(ContentDialogResult),
     Dispose(Box<Doomed>, isize),
     Disposed(Box<Doomed>, Result<shell::Disposed, String>),
@@ -66,6 +71,7 @@ pub enum Message {
     FocusFilter,
     ColorScheme(ColorScheme),
     Placed(WindowPlacement),
+    Resized(WindowSize),
     SaveSettings,
     SetTheme(Theme),
     SetColorMode(ColorMode),
@@ -83,6 +89,8 @@ pub enum Message {
 
 pub struct SpaceViewer {
     pub(crate) settings: Settings,
+    /// `settings` as last read or written, to tell this window's changes from those of others.
+    stored: Settings,
     pub(crate) elevated: bool,
     pub(crate) dark: bool,
     pub(crate) drives: Drives,
@@ -104,7 +112,14 @@ pub struct SpaceViewer {
     pub(crate) busy: Option<String>,
     pub(crate) doomed: Option<Doomed>,
     pub(crate) show_settings: bool,
+    /// Revision of the tree and metric that the folder colours of the treemap stem from.
+    gist_of: Option<(u64, SizeMetric)>,
+    /// Counts applied filters, so that a list of new matches starts at its top.
+    pub(crate) filter_run: u64,
     pub(crate) filter_box: ElementRef<TextBox>,
+    pub(crate) cancel_button: ElementRef<Button>,
+    /// Client width of the window.
+    pub(crate) width: f64,
     pub(crate) version: &'static str,
     next_id: u64,
     request: u64,
@@ -112,6 +127,19 @@ pub struct SpaceViewer {
     save: Option<ComponentTimer>,
     settle: Option<ComponentTimer>,
     pane_grab: Option<(f64, f64)>,
+    /// Paths deleted since the running scan began, which may have listed them before.
+    gone: Vec<String>,
+    bin: BinScan,
+}
+
+/// The rescan of the Recycle Bin that follows recycling something.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum BinScan {
+    #[default]
+    Idle,
+    Running,
+    /// Something else was recycled in the meantime.
+    Outdated,
 }
 
 impl Component for SpaceViewer {
@@ -124,6 +152,7 @@ impl Component for SpaceViewer {
         let dark = settings.theme == Theme::Dark;
         let viewer = Self {
             map: Map::new(style(&settings, dark)),
+            stored: settings.clone(),
             settings,
             elevated: process::is_elevated(),
             dark,
@@ -145,7 +174,11 @@ impl Component for SpaceViewer {
             busy: None,
             doomed: None,
             show_settings: false,
+            gist_of: None,
+            filter_run: 0,
             filter_box: ElementRef::new(),
+            cancel_button: ElementRef::new(),
+            width: 1180.0,
             version: env!("CARGO_PKG_VERSION"),
             next_id: 0,
             request: 0,
@@ -153,6 +186,8 @@ impl Component for SpaceViewer {
             save: None,
             settle: None,
             pane_grab: None,
+            gone: Vec::new(),
+            bin: BinScan::default(),
         };
         viewer.list_drives(context);
         viewer
@@ -166,7 +201,7 @@ impl Component for SpaceViewer {
                     Message::Tick
                 });
                 if let Some(path) = &context.input().initial {
-                    self.scan_path(path, context);
+                    self.scan_path(path.clone(), context);
                 }
             }
             Message::DrivesListed(drives) => self.drives = Some(Rc::new(drives)),
@@ -179,14 +214,14 @@ impl Component for SpaceViewer {
                     });
             }
             Message::FolderChosen(Ok(Some(path))) => {
-                self.scan_path(&path.to_string_lossy(), context);
+                self.scan_path(path.to_string_lossy().into_owned(), context);
             }
             Message::FolderChosen(Ok(None)) => {}
             Message::FolderChosen(Err(error)) => self.fail("The folder picker failed", error),
-            Message::Scan(path) => self.scan_path(&path, context),
+            Message::Scan(path) => self.scan_path(path, context),
             Message::Dropped(DroppedData::StorageItems(items)) => {
                 if let Some(item) = items.first() {
-                    self.scan_path(&item.path, context);
+                    self.scan_path(item.path.to_string(), context);
                 }
             }
             Message::Dropped(_) => {}
@@ -197,16 +232,17 @@ impl Component for SpaceViewer {
                     .then(|| context.set_timeout(TICK, Message::Tick));
             }
             Message::Scanned(scanned) => self.scanned(*scanned, context),
-            Message::BinScanned(document, outcome) => {
-                if let Some(outcome) = outcome {
-                    self.refresh_bin(document, &outcome, context);
+            Message::BinScanned(document, outcome) => self.bin_scanned(document, outcome, context),
+            Message::Usage(document, usage) => {
+                if let Some(current) = self.document.as_mut().filter(|d| d.id == document)
+                    && usage.is_some()
+                    && current.volume != usage
+                {
+                    current.volume = usage;
+                    self.show_view();
                 }
             }
-            Message::CancelScan => {
-                if let Some(job) = self.job.take() {
-                    job.progress.cancel();
-                }
-            }
+            Message::CancelScan => self.cancel_job(),
             Message::Home => {
                 self.cancel_job();
                 self.close_document();
@@ -246,6 +282,7 @@ impl Component for SpaceViewer {
             }
             Message::FilterSettled => {
                 self.settle = None;
+                self.filter_run += 1;
                 if Query::parse(&self.filter).is_some() {
                     self.tab = Tab::Largest;
                 }
@@ -265,14 +302,29 @@ impl Component for SpaceViewer {
                 }
             }
             Message::PickType(extension) => {
-                self.filter = if extension.is_empty() {
-                    "-*.*".into()
-                } else {
-                    format!("ext:{extension}")
+                self.filter = match extension.as_str() {
+                    "" => "ext:\"\"".into(),
+                    list if list.contains(',') => format!("*.{list}"),
+                    single => format!("ext:{single}"),
                 };
                 self.settle = Some(context.set_timeout(Duration::ZERO, Message::FilterSettled));
             }
             Message::Act(action, node) => self.act(action, node, context),
+            Message::Vetted(doomed, reason) => {
+                let current = self.document.as_ref().map(|document| document.id);
+                if let Some(reason) = reason {
+                    self.fail("Not deleted", reason);
+                } else if current != Some(doomed.document)
+                    || self.busy.is_some()
+                    || self.doomed.is_some()
+                {
+                    // Overtaken by something else.
+                } else if doomed.permanent || self.settings.confirm_recycle {
+                    self.doomed = Some(*doomed);
+                } else {
+                    self.dispose(*doomed, context);
+                }
+            }
             Message::ConfirmClosed(result) => {
                 if let Some(doomed) = self.doomed.take()
                     && result == ContentDialogResult::Primary
@@ -282,6 +334,7 @@ impl Component for SpaceViewer {
             }
             Message::Dispose(doomed, owner) => {
                 context.spawn_background(move |_| {
+                    let _work = work::begin();
                     let how = if doomed.permanent {
                         shell::Disposal::Permanent
                     } else {
@@ -327,12 +380,15 @@ impl Component for SpaceViewer {
             Message::Escape => {
                 if self.show_settings {
                     self.show_settings = false;
+                } else if self.replacing() {
+                    self.cancel_job();
                 } else if !self.filter.is_empty() {
                     self.filter.clear();
+                    self.filter_run += 1;
                     self.analyze(context);
                     self.map.focus();
                 } else if self.job.is_some() {
-                    self.update(Message::CancelScan, context);
+                    self.cancel_job();
                 } else {
                     self.select(None);
                 }
@@ -352,9 +408,9 @@ impl Component for SpaceViewer {
                 });
                 self.save_soon(context);
             }
+            Message::Resized(size) => self.width = size.width,
             Message::SaveSettings => {
-                self.save = None;
-                if let Err(error) = store::save(&self.settings) {
+                if let Err(error) = self.save_now() {
                     self.fail("Settings could not be saved", error.to_string());
                 }
             }
@@ -404,7 +460,7 @@ impl Component for SpaceViewer {
             }
             Message::PaneGrab(info) => {
                 if info.is_left_button_pressed && info.capture_succeeded == Some(true) {
-                    self.pane_grab = Some((info.window_x, self.settings.pane_width));
+                    self.pane_grab = Some((info.window_x, self.shown_pane_width()));
                 }
             }
             Message::PaneDrag(info) => {
@@ -468,6 +524,28 @@ impl SpaceViewer {
         self.save = Some(context.set_timeout(SAVE_DELAY, Message::SaveSettings));
     }
 
+    fn save_now(&mut self) -> std::io::Result<()> {
+        self.save = None;
+        store::save(&self.settings.rebase(&self.stored, &store::load()))?;
+        self.stored = self.settings.clone();
+        Ok(())
+    }
+
+    /// The pane leaves room for the treemap when the window is narrow.
+    pub(crate) fn shown_pane_width(&self) -> f64 {
+        let room = self.width - 276.0;
+        self.settings
+            .pane_width
+            .min(room.max(Settings::PANE_RANGE.0))
+    }
+
+    /// Whether the scanning page is shown.
+    pub(crate) fn replacing(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| matches!(job.target, Target::Replace { .. }))
+    }
+
     fn list_drives(&self, context: &ComponentContext<Self>) {
         context.spawn_background(|_| Message::DrivesListed(drives::list()));
     }
@@ -478,20 +556,13 @@ impl SpaceViewer {
 
     // ---- scanning ----------------------------------------------------------------------------
 
-    fn scan_path(&mut self, path: &str, context: &ComponentContext<Self>) {
+    fn scan_path(&mut self, path: String, context: &ComponentContext<Self>) {
         self.show_settings = false;
-        let Some(path) = drives::normalize(path) else {
-            self.fail(
-                "Nothing to scan there",
-                format!("{path} is not a folder that can be opened."),
-            );
-            return;
-        };
         self.start(path, Target::Replace { restore: None }, context);
     }
 
     fn rescan(&mut self, node: NodeId, context: &ComponentContext<Self>) {
-        let Some(document) = &self.document else {
+        let Some(document) = self.document.as_ref().filter(|_| self.job.is_none()) else {
             return;
         };
         let id = document.id;
@@ -499,6 +570,8 @@ impl SpaceViewer {
             let path = document.path.clone();
             let restore = Some(read(&document.tree).path(self.history.current()));
             self.start(path, Target::Replace { restore }, context);
+        } else if read(&document.tree).has_flag(node, flags::REPARSE) {
+            // What a link leads to is counted in its own place.
         } else if let Some(path) = self.exact_path(node) {
             self.start(path, Target::Folder { document: id, node }, context);
         }
@@ -509,29 +582,54 @@ impl SpaceViewer {
         self.notice = None;
         let id = self.id();
         let progress = Arc::new(Progress::default());
-        let whole_volume = drives::is_volume_root(&path);
+        let expected = Arc::new(AtomicU64::new(0));
+        let root = match &target {
+            Target::Replace { .. } => None,
+            Target::Folder { .. } => self.document.as_ref().map(|d| d.path.clone()),
+        };
         self.job = Some(Job {
             id,
             path: path.clone(),
             progress: Arc::clone(&progress),
             started: Instant::now(),
-            expected: whole_volume
-                .then(|| drives::usage(&path))
-                .flatten()
-                .map(|(total, free)| total.saturating_sub(free)),
+            expected: Arc::clone(&expected),
             target,
         });
         let fast = self.settings.fast_scan;
+        // Even looking at a path can take long when it is on a server that does not answer.
         context.spawn_background(move |_| {
+            let (path, result) = match root {
+                Some(root) => {
+                    let result = scan::scan(&path, fast, &progress);
+                    (path, result.map_err(|error| doubt(error, &root)))
+                }
+                None => match drives::normalize(&path) {
+                    Some(path) => {
+                        if drives::is_volume_root(&path)
+                            && let Some((total, free)) = drives::usage(&path)
+                        {
+                            expected.store(total.saturating_sub(free), Ordering::Relaxed);
+                        }
+                        let result = scan::scan(&path, fast, &progress);
+                        (path, result)
+                    }
+                    None => {
+                        let reason = "This is not a folder that can be opened.";
+                        (path, Err(ScanError::Root(std::io::Error::other(reason))))
+                    }
+                },
+            };
             Message::Scanned(Box::new(Scanned {
                 job: id,
-                result: scan::scan(&path, fast, &progress),
+                path,
+                result,
             }))
         });
         self.tick = Some(context.set_timeout(TICK, Message::Tick));
     }
 
     fn cancel_job(&mut self) {
+        self.gone.clear();
         if let Some(job) = self.job.take() {
             job.progress.cancel();
         }
@@ -542,12 +640,19 @@ impl SpaceViewer {
             return;
         };
         self.tick = None;
-        let outcome = match scanned.result {
-            Ok(outcome) => outcome,
-            Err(ScanError::Cancelled) => return,
-            Err(ScanError::Root(error))
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && let Target::Folder { document, node } = job.target =>
+        let gone = std::mem::take(&mut self.gone);
+        let forget = |tree: &mut Tree| {
+            for path in &gone {
+                if let Some(node) = tree.find(path) {
+                    tree.remove(node);
+                }
+            }
+        };
+        let mut outcome = match (scanned.result, &job.target) {
+            (Ok(outcome), _) => outcome,
+            (Err(ScanError::Cancelled), _) => return,
+            (Err(ScanError::Root(error)), &Target::Folder { document, node })
+                if error.kind() == std::io::ErrorKind::NotFound =>
             {
                 // The folder was deleted elsewhere since the last scan.
                 if let Some(current) = self.document.as_ref().filter(|d| d.id == document) {
@@ -556,12 +661,9 @@ impl SpaceViewer {
                 }
                 return;
             }
-            Err(error) => {
-                self.fail(
-                    &format!("{} could not be scanned", job.path),
-                    error.to_string(),
-                );
-                return;
+            (Err(error), _) => {
+                let title = format!("{} could not be scanned", scanned.path);
+                return self.fail(&title, error.to_string());
             }
         };
         match job.target {
@@ -575,44 +677,50 @@ impl SpaceViewer {
                         return;
                     }
                     tree.graft(node, &outcome.tree);
+                    forget(&mut tree);
                 }
                 self.edited(context);
             }
             Target::Replace { restore } => {
-                self.settings.remember(&job.path);
+                self.settings.remember(&scanned.path);
                 self.save_soon(context);
+                outcome.tree.forget_ids();
+                forget(&mut outcome.tree);
                 let id = self.id();
-                let document = Document::new(id, job.path, outcome);
+                let document = Document::new(id, scanned.path, outcome);
                 if document.denied > 0 {
-                    let count = plural(
-                        document.denied,
-                        "folder could not be read",
-                        "folders could not be read",
-                    );
+                    // Rights on this PC change nothing about what a server permits.
+                    let elevate = !self.elevated && !document.remote;
                     self.notice = Some(Notice {
                         severity: InfoBarSeverity::Informational,
-                        title: count,
-                        message: if self.elevated {
-                            "Windows does not allow access to them, so their size is missing."
-                        } else {
+                        title: plural(
+                            document.denied,
+                            "folder could not be read",
+                            "folders could not be read",
+                        ),
+                        message: if elevate {
                             "Restart as administrator to include them."
+                        } else {
+                            "Windows does not allow access to them, so their size is missing."
                         }
                         .into(),
-                        action: (!self.elevated).then_some(NoticeAction::Elevate),
+                        action: elevate.then_some(NoticeAction::Elevate),
                     });
                 }
                 self.map.set_tree(Some(Arc::clone(&document.tree)));
+                self.gist_of = None;
                 self.history = History::default();
                 self.selected = None;
                 self.hover = None;
                 self.matches = None;
+                self.largest = Rc::default();
+                self.types = Rc::default();
                 if let Some(node) = restore.and_then(|path| read(&document.tree).find(&path)) {
                     self.history.go(node);
                 }
                 self.document = Some(document);
                 self.show_view();
                 self.analyze(context);
-                self.map.focus();
             }
         }
     }
@@ -638,6 +746,10 @@ impl SpaceViewer {
     fn map_event(&mut self, event: MapEvent, context: &ComponentContext<Self>) {
         match event {
             MapEvent::Select(node) => self.select(node),
+            MapEvent::Step(node) => {
+                self.select(Some(node));
+                self.announce(node);
+            }
             MapEvent::Hover(node) => self.hover = node,
             MapEvent::Zoom(node) => self.go(node, context),
             MapEvent::Open(node) => self.act(Action::Open, node, context),
@@ -657,6 +769,18 @@ impl SpaceViewer {
     fn select(&mut self, node: Option<NodeId>) {
         self.selected = node;
         self.map.set_selected(node);
+    }
+
+    /// Tells screen readers about a selection that moved without the focus moving.
+    fn announce(&self, node: NodeId) {
+        if let Some(document) = &self.document {
+            let tree = read(&document.tree);
+            let size = format::bytes(tree.size(node, self.settings.metric));
+            let text = format!("{}, {size}", tree.name(node));
+            let notification = AutomationNotification::new(text).activity_id("selection");
+            // Any element with an automation peer will do; the treemap has none.
+            _ = self.filter_box.request_notification(notification);
+        }
     }
 
     fn go(&mut self, node: NodeId, context: &ComponentContext<Self>) {
@@ -717,8 +841,10 @@ impl SpaceViewer {
         let view = self.history.current();
         let metric = self.settings.metric;
         let query = Query::parse(&self.filter);
+        let known = self.gist_of;
         context.spawn_background(move |_| {
             let tree = read(&tree);
+            let gist_of = (tree.revision(), metric);
             let matches = query.map(|query| {
                 Matches::compute(&tree, view, &query, metric, process::now(), LARGEST)
             });
@@ -730,6 +856,8 @@ impl SpaceViewer {
                 },
                 types: stats::extensions(&tree, view, metric),
                 matches,
+                gist: (known != Some(gist_of)).then(|| Gist::compute(&tree, metric)),
+                gist_of,
             }))
         });
     }
@@ -744,17 +872,26 @@ impl SpaceViewer {
         self.matches = analysis.matches.map(Rc::new);
         self.lists_revision += 1;
         self.map.set_matches(self.matches.clone());
+        if let Some(gist) = analysis.gist {
+            self.gist_of = Some(analysis.gist_of);
+            self.map.set_gist(gist);
+        }
     }
 
     /// Refreshes everything derived from the tree after it changed in place.
     fn edited(&mut self, context: &ComponentContext<Self>) {
-        let Some(document) = &mut self.document else {
+        let Some(document) = &self.document else {
             return;
         };
         if document.volume.is_some() {
-            document.volume = drives::usage(&document.path);
+            let (id, path) = (document.id, document.path.clone());
+            context.spawn_background(move |_| Message::Usage(id, drives::usage(&path)));
         }
         let tree = Arc::clone(&document.tree);
+        let remap = write(&tree).compact();
+        if let Some(remap) = remap {
+            self.renumber(&remap);
+        }
         {
             let tree = read(&tree);
             self.history.prune(&tree);
@@ -766,6 +903,28 @@ impl SpaceViewer {
         self.map.set_selected(self.selected);
         self.show_view();
         self.analyze(context);
+    }
+
+    /// Follows the tree after it has renumbered its nodes.
+    fn renumber(&mut self, remap: &Remap) {
+        let list = |nodes: &[NodeId]| nodes.iter().filter_map(|&node| remap.get(node)).collect();
+        self.history.remap(remap);
+        self.selected = self.selected.and_then(|node| remap.get(node));
+        self.hover = None;
+        self.contents = Rc::new(list(&self.contents));
+        self.largest = Rc::new(list(&self.largest));
+        self.matches = None;
+        self.lists_revision += 1;
+        if let Some(job) = &mut self.job
+            && let Target::Folder { node, .. } = &mut job.target
+        {
+            // Without a counterpart, its folder is gone, and so is the reason for the scan.
+            match remap.get(*node) {
+                Some(new) => *node = new,
+                None => self.cancel_job(),
+            }
+        }
+        self.map.renumbered(self.history.current());
     }
 
     // ---- actions on files --------------------------------------------------------------------
@@ -834,14 +993,10 @@ impl SpaceViewer {
                 "The scanned folder itself cannot be deleted here.",
             );
         }
-        if let Some(reason) = shell::protection(&path) {
-            return self.fail("Not deleted", reason);
-        }
         let tree = read(&document.tree);
         let size = format::bytes(tree.size(node, self.settings.metric));
-        let doomed = Doomed {
+        let doomed = Box::new(Doomed {
             document: document.id,
-            node,
             name: tree.name(node).to_owned(),
             summary: if tree.is_dir(node) {
                 format!("{size} in {}", describe_kind(&tree, node))
@@ -850,13 +1005,11 @@ impl SpaceViewer {
             },
             path,
             permanent,
-        };
-        drop(tree);
-        if permanent || self.settings.confirm_recycle {
-            self.doomed = Some(doomed);
-        } else {
-            self.dispose(doomed, context);
-        }
+        });
+        context.spawn_background(move |_| {
+            let reason = shell::protection(&doomed.path);
+            Message::Vetted(doomed, reason)
+        });
     }
 
     fn dispose(&mut self, doomed: Doomed, context: &ComponentContext<Self>) {
@@ -880,69 +1033,82 @@ impl SpaceViewer {
         context: &ComponentContext<Self>,
     ) {
         self.busy = None;
-        let current = self
+        // The item may have a new number by now, or be in a newer scan of the same place.
+        let node = self
             .document
             .as_ref()
-            .filter(|document| document.id == doomed.document);
+            .and_then(|document| read(&document.tree).find(&doomed.path));
         match result {
             Ok(shell::Disposed::Done) => {
-                let Some(document) = current else {
+                if self.job.is_some() {
+                    self.gone.push(doomed.path);
+                }
+                let (Some(node), Some(document)) = (node, &self.document) else {
                     return;
                 };
-                let whole_volume = document.volume.is_some();
-                let (id, root) = (document.id, document.path.clone());
-                let removed = write(&document.tree).remove(doomed.node);
-                if removed {
-                    self.edited(context);
-                }
                 // Recycled files still occupy the drive, so show where they went.
-                if whole_volume && !doomed.permanent {
-                    context.spawn_background(move |_| {
-                        let progress = Progress::default();
-                        let bin = format!("{root}$Recycle.Bin");
-                        let outcome = scan::scan(&bin, false, &progress).ok();
-                        Message::BinScanned(id, outcome.map(Box::new))
-                    });
+                let recycled = document.volume.is_some() && !doomed.permanent;
+                write(&document.tree).remove(node);
+                self.edited(context);
+                if recycled {
+                    self.scan_bin(context);
                 }
             }
-            Ok(shell::Disposed::Cancelled) => {
-                if current.is_some() {
-                    self.recheck(doomed.node, context);
-                }
-            }
+            Ok(shell::Disposed::Cancelled) => {}
             Err(error) => {
-                let recheck = current.is_some();
-                if recheck {
-                    self.recheck(doomed.node, context);
+                // Part of a folder may be gone.
+                if let (Some(node), Some(document)) = (node, &self.document)
+                    && read(&document.tree).is_dir(node)
+                {
+                    self.rescan(node, context);
                 }
-                self.fail(&format!("{} was not fully deleted", doomed.name), error);
+                self.fail(&format!("{} was not deleted", doomed.name), error);
             }
         }
     }
 
-    /// Part of a folder may be gone after an interrupted deletion.
-    fn recheck(&mut self, node: NodeId, context: &ComponentContext<Self>) {
-        let is_dir = self
-            .document
-            .as_ref()
-            .is_some_and(|document| read(&document.tree).is_dir(node));
-        if is_dir {
-            self.rescan(node, context);
-        }
-    }
-
-    fn refresh_bin(
-        &mut self,
-        document: u64,
-        outcome: &scan::Outcome,
-        context: &ComponentContext<Self>,
-    ) {
-        let Some(current) = self.document.as_ref().filter(|d| d.id == document) else {
+    fn scan_bin(&mut self, context: &ComponentContext<Self>) {
+        let Some(document) = &self.document else {
             return;
         };
+        if self.bin != BinScan::Idle {
+            self.bin = BinScan::Outdated;
+            return;
+        }
+        self.bin = BinScan::Running;
+        let (id, path) = (document.id, format!("{}{RECYCLE_BIN}", document.path));
+        context.spawn_background(move |_| {
+            let outcome = scan::scan(&path, false, &Progress::default()).ok();
+            Message::BinScanned(id, outcome.map(Box::new))
+        });
+    }
+
+    fn bin_scanned(
+        &mut self,
+        document: u64,
+        outcome: Option<Box<scan::Outcome>>,
+        context: &ComponentContext<Self>,
+    ) {
+        let outdated = std::mem::take(&mut self.bin) == BinScan::Outdated;
+        if outdated {
+            return self.scan_bin(context);
+        }
+        let current = self.document.as_ref().filter(|d| d.id == document);
+        let (Some(current), Some(outcome)) = (current, outcome) else {
+            return;
+        };
+        let tree = Arc::clone(&current.tree);
+        let path = format!("{}{RECYCLE_BIN}", current.path);
+        let known = read(&tree).find(&path);
+        if known.is_none() {
+            // Windows creates the folder when it is first needed.
+            let attributes = flags::DIR | flags::HIDDEN | flags::SYSTEM;
+            let remap = write(&tree).insert_folder(NodeId::ROOT, RECYCLE_BIN, attributes);
+            self.renumber(&remap);
+        }
         {
-            let mut tree = write(&current.tree);
-            let Some(bin) = tree.find(&format!("{}$Recycle.Bin", current.path)) else {
+            let mut tree = write(&tree);
+            let Some(bin) = tree.find(&path) else {
                 return;
             };
             tree.graft(bin, &outcome.tree);
@@ -951,8 +1117,13 @@ impl SpaceViewer {
     }
 
     fn elevate(&mut self, context: &ComponentContext<Self>) {
-        let path = self.document.as_ref().map(|document| document.path.clone());
-        if let Err(error) = store::save(&self.settings) {
+        if self.busy.is_some() {
+            return;
+        }
+        // Drive letters of network shares do not exist for the administrator.
+        let document = self.document.as_ref().filter(|document| !document.remote);
+        let path = document.map(|document| document.path.clone());
+        if let Err(error) = self.save_now() {
             return self.fail("Settings could not be saved", error.to_string());
         }
         match process::relaunch_elevated(path.as_deref()) {
@@ -970,13 +1141,11 @@ impl SpaceViewer {
         let tree = Arc::clone(&document.tree);
         let view = self.history.current();
         context.spawn_background(move |_| {
-            let write = || -> std::io::Result<()> {
-                let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
-                export::csv(&read(&tree), view, &mut file)?;
-                file.into_inner()?.sync_all()
-            };
+            let _work = work::begin();
+            // A copy, so that a slow disk does not keep the tree locked.
+            let tree = read(&tree).clone();
             Message::Exported(
-                write()
+                write_csv(&tree, view, &path)
                     .map(|()| path.display().to_string())
                     .map_err(|error| error.to_string()),
             )
@@ -989,8 +1158,47 @@ impl SpaceViewer {
         if permille > 0 {
             return Some(permille as f64 / 1000.0);
         }
-        let expected = job.expected.filter(|&bytes| bytes > 0)?;
+        let expected = job.expected.load(Ordering::Relaxed);
+        if expected == 0 {
+            return None;
+        }
         let found = job.progress.bytes.load(Ordering::Relaxed);
         Some((found as f64 / expected as f64).min(0.99))
     }
+}
+
+impl Drop for SpaceViewer {
+    fn drop(&mut self) {
+        if self.save.take().is_some() {
+            _ = self.save_now();
+        }
+    }
+}
+
+/// A folder that cannot be found because its whole drive or server is gone was not deleted.
+fn doubt(error: ScanError, root: &str) -> ScanError {
+    match error {
+        ScanError::Root(error)
+            if error.kind() == std::io::ErrorKind::NotFound && std::fs::metadata(root).is_err() =>
+        {
+            ScanError::Root(std::io::Error::other(error.to_string()))
+        }
+        other => other,
+    }
+}
+
+/// Leaves either the complete file or what was there before.
+fn write_csv(tree: &Tree, view: NodeId, path: &Path) -> std::io::Result<()> {
+    let temporary = path.with_added_extension("tmp");
+    let write = || {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&temporary)?);
+        export::csv(tree, view, &mut file)?;
+        file.into_inner()?.sync_all()?;
+        std::fs::rename(&temporary, path)
+    };
+    let result = write();
+    if result.is_err() {
+        _ = std::fs::remove_file(&temporary);
+    }
+    result
 }

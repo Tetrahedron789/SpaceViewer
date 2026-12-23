@@ -1,6 +1,6 @@
 //! Multi-threaded directory walker, independent of the operating system API used to list folders.
 
-use crate::tree::{Batch, NodeId, SizeMetric, Tree, flags};
+use crate::tree::{Batch, FileName, NodeId, SizeMetric, Tree, flags};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -78,7 +78,8 @@ pub trait Lister: Send {
 
 /// Walks everything below `root` with `threads` workers.
 ///
-/// Files that appear under several names (equal non-zero ids) are counted once.
+/// Files that appear under several names (equal non-zero ids) are counted once. The tree keeps
+/// the ids of all files, ready to be grafted; [`Tree::forget_ids`] frees those no longer needed.
 ///
 /// Cancelling takes effect between folders; a lister that may spend long in a single folder
 /// should watch for cancellation itself and return any error.
@@ -143,11 +144,11 @@ pub fn walk<L: Lister>(
         None if progress.is_cancelled() => return Err(ScanError::Cancelled),
         None => {}
     }
-    let batches = found.into_batches();
+    let (batches, files) = found.finish();
     if progress.is_cancelled() {
         return Err(ScanError::Cancelled);
     }
-    let tree = Tree::from_batches(root, flags::DIR, batches);
+    let tree = Tree::from_batches_with_files(root, flags::DIR, batches, files);
     // Extra hard links were still included while the scan was running.
     progress.bytes.store(
         tree.size(NodeId::ROOT, SizeMetric::Allocated),
@@ -204,8 +205,8 @@ impl Listing {
 #[derive(Default)]
 struct Findings {
     batches: Vec<Batch>,
-    /// File identifier and node id of every file that might have further names.
-    files: Vec<(u64, u32)>,
+    /// Every file that might have further names.
+    files: Vec<FileName>,
     /// Folders whose entry, in the batch of their parent, still has to be marked.
     denied: Vec<u32>,
 }
@@ -238,7 +239,7 @@ impl Findings {
             let mut flags = batch.flags(index);
             if flags & flags::DIR == 0 {
                 if let Some(&file) = ids.get(index).filter(|&&file| file != 0) {
-                    self.files.push((file, id));
+                    self.files.push(FileName { file, node: id });
                 }
                 continue;
             }
@@ -286,30 +287,21 @@ impl Findings {
     }
 
     /// Applies the marks that only the complete picture allows.
-    fn into_batches(self) -> Vec<Batch> {
+    fn finish(self) -> (Vec<Batch>, Vec<FileName>) {
         let Self {
             mut batches,
             mut files,
             denied,
         } = self;
         batches.sort_unstable_by_key(|batch| batch.first_id);
-        let locate = |batches: &[Batch], id: u32| {
-            let batch = batches.partition_point(|batch| batch.first_id <= id) - 1;
-            (batch, (id - batches[batch].first_id) as usize)
-        };
         // Never the root, which has no entry: its failure ends the scan.
         for id in denied {
-            let (batch, index) = locate(&batches, id);
-            batches[batch].mark(index, flags::DENIED);
+            let batch = batches.partition_point(|batch| batch.first_id <= id) - 1;
+            let batch = &mut batches[batch];
+            batch.mark((id - batch.first_id) as usize, flags::DENIED);
         }
         files.sort_unstable();
-        for pair in files.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                let (batch, index) = locate(&batches, pair[1].1);
-                batches[batch].mark_hard_link(index);
-            }
-        }
-        batches
+        (batches, files)
     }
 }
 
