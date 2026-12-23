@@ -299,7 +299,15 @@ try {
 
     # ---- a large folder, read folder by folder ----------------------------------------------------
     Start-App "`"$env:SystemRoot`""
-    Check 'the Windows folder is scanned' ([bool](Find 'treemap' 120))
+    # How long this takes depends on the drive, so only a scan that gets nowhere has failed.
+    $last = ''
+    for ($i = 0; $i -lt 40 -and -not ($map = Find 'treemap' 15); $i++) {
+        $now = Text 'scan-progress'
+        Write-Host "      $now"
+        if ($now -and $now -eq $last) { break }
+        $last = $now
+    }
+    Check 'the Windows folder is scanned' ([bool]$map)
     Write-Host "      $(Text 'status-item'); $(Text 'status-scan')"
     Stop-App
 

@@ -472,12 +472,14 @@ impl SpaceViewer {
                     .font_weight(FontWeight::SEMI_BOLD)
                     .text_trimming(TextTrimming::CharacterEllipsis),
                 bar,
-                TextBlock::new().text(format!(
-                    "{} in {} and {}",
-                    format::bytes(bytes),
-                    plural(files, "file", "files"),
-                    plural(folders, "folder", "folders"),
-                )),
+                TextBlock::new()
+                    .text(format!(
+                        "{} in {} and {}",
+                        format::bytes(bytes),
+                        plural(files, "file", "files"),
+                        plural(folders, "folder", "folders"),
+                    ))
+                    .automation_id("scan-progress"),
                 faint(job.progress.current()).height(18.0),
                 Grid::new()
                     .columns([GridLength::STAR, GridLength::Auto])
