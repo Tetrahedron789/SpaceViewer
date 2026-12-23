@@ -20,7 +20,8 @@ fn main() {
     platform::process::adopt_portable();
     let running = platform::process::announce();
     let launch = app::Launch { initial };
-    let result = windows_reactor::App::run_component::<app::SpaceViewer>(launch);
+    let result = platform::process::load_runtime()
+        .and_then(|()| windows_reactor::App::run_component::<app::SpaceViewer>(launch));
     model::work::finish();
     if let Err(error) = result {
         platform::process::fatal(&format!("SpaceViewer could not start.\n\n{error}"));
