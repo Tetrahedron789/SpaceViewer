@@ -227,7 +227,8 @@ impl SpaceViewer {
 
     fn title_bar(&self, filterable: bool, context: &ViewContext<Self>) -> View {
         let bar = TitleBar::new()
-            .title("SpaceViewer")
+            // As `title`, it would replace the title of the window, which names the folder.
+            .subtitle("SpaceViewer")
             .icon(Icon::image_data(EncodedImage::from_static(ICON)))
             .preferred_height(WindowTitleBarHeight::Tall)
             .right_header(icon_button(
@@ -506,11 +507,11 @@ impl SpaceViewer {
         );
         let surface = self
             .map
-            .view(context.callback(Message::Map), &label)
+            .view(context.callback(self.within(Message::Map)), &label)
             .grid_column(0);
         let surface: View = match self.selected {
             Some(node) => {
-                let act = context.callback(move |action| Message::Act(action, node));
+                let act = context.callback(self.within(move |action| Message::Act(action, node)));
                 surface.menu(node_menu(&tree, node, view, move |action| act.call(action)))
             }
             None => surface.into(),
@@ -549,6 +550,12 @@ impl SpaceViewer {
             .into()
     }
 
+    /// Makes messages that lapse once the nodes have been renumbered.
+    fn within<T, F: Fn(T) -> Message>(&self, message: F) -> impl Fn(T) -> Message + use<T, F> {
+        let numbering = self.numbering;
+        move |value| Message::Within(numbering, Box::new(message(value)))
+    }
+
     fn pane_grip(&self, context: &ViewContext<Self>) -> View {
         Border::new()
             .grid_column(1)
@@ -580,6 +587,7 @@ impl SpaceViewer {
             revision: self.lists_revision,
             view: self.history.current(),
             filter_run: self.filter_run,
+            numbering: self.numbering,
             metric: self.settings.metric,
             color_mode: self.settings.color_mode,
             dark: self.dark,
@@ -590,12 +598,12 @@ impl SpaceViewer {
             contents: Rc::clone(&self.contents),
             largest: Rc::clone(&self.largest),
             types: Rc::clone(&self.types),
-            on_event: context.callback(|event| match event {
+            on_event: context.callback(self.within(|event| match event {
                 PaneEvent::Tab(tab) => Message::Tab(tab),
                 PaneEvent::Row(node) => Message::Row(node),
                 PaneEvent::PickType(extension) => Message::PickType(extension),
                 PaneEvent::Act(action, node) => Message::Act(action, node),
-            }),
+            })),
         }
     }
 
@@ -686,7 +694,7 @@ impl SpaceViewer {
                 .rev()
                 .map(|&node| MenuItem::item(node.0.to_string(), tree.name(node)))
                 .collect();
-            let go = context.callback(Message::Go);
+            let go = context.callback(self.within(Message::Go));
             parts.push(keyed(
                 "more",
                 Button::new()
@@ -720,7 +728,7 @@ impl SpaceViewer {
                     .automation_name(tree.name(node))
                     .style(ButtonStyle::Subtle)
                     .padding(Thickness::xy(8.0, 4.0))
-                    .on_click(context.callback(move |()| Message::Go(node)))
+                    .on_click(context.callback(self.within(move |()| Message::Go(node))))
                     .content(
                         TextBlock::new()
                             .text(tree.name(node))
@@ -862,9 +870,12 @@ impl SpaceViewer {
             format!("{}   {size}", tree.path(node))
         };
         // The side pane shows the selection as well, but nothing else sums up a filter.
+        let selected = self.selected.filter(live);
         let left = if let Some(node) = self.hover.filter(live) {
             item(node)
-        } else if let Some(matches) = &self.matches {
+        } else if let Some(matches) = &self.matches
+            && (self.settings.show_pane || selected.is_none())
+        {
             let one = matches.files == 1;
             format!(
                 "{} {}, {}",
@@ -872,7 +883,7 @@ impl SpaceViewer {
                 if one { "matches" } else { "match" },
                 format::bytes(matches.bytes)
             )
-        } else if let Some(node) = self.selected.filter(live) {
+        } else if let Some(node) = selected {
             item(node)
         } else {
             let view = self.history.current();
@@ -902,10 +913,12 @@ impl SpaceViewer {
                     )
                 })
                 .unwrap_or_default();
-            format!(
-                "{volume}scanned in {}{how}",
+            let elapsed = if document.elapsed.as_millis() < 100 {
+                "under 0.1 s".into()
+            } else {
                 format::duration(document.elapsed)
-            )
+            };
+            format!("{volume}scanned in {elapsed}{how}")
         };
         Grid::new()
             .automation_id("status")

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use windows_pickers::{FolderPicker, SaveFilePicker};
 use windows_reactor::*;
 
+const NOT_A_FOLDER: &str = "This is not a folder that can be opened.";
 const TICK: Duration = Duration::from_millis(120);
 const SAVE_DELAY: Duration = Duration::from_millis(700);
 const FILTER_DELAY: Duration = Duration::from_millis(180);
@@ -36,6 +37,10 @@ pub enum Message {
     ChooseFolder,
     FolderChosen(Result<Option<PathBuf>, String>),
     Scan(String),
+    /// The full path of a folder to scan instead of what is being scanned, if there is one.
+    Probed(u64, String, Option<String>),
+    /// A message with node ids, valid for the given `SpaceViewer::numbering` only.
+    Within(u64, Box<Message>),
     Dropped(DroppedData),
     Tick,
     Scanned(Box<Scanned>),
@@ -59,8 +64,7 @@ pub enum Message {
     Vetted(Box<Doomed>, Option<&'static str>),
     ConfirmClosed(ContentDialogResult),
     Dispose(Box<Doomed>, isize),
-    /// Says as well whether the item is gone, which can be the case even after an error.
-    Disposed(Box<Doomed>, Result<shell::Disposed, String>, bool),
+    Disposed(Box<Doomed>, shell::Disposed),
     DismissNotice,
     NoticeAction,
     Elevate,
@@ -130,6 +134,12 @@ pub struct SpaceViewer {
     pane_grab: Option<(f64, f64)>,
     /// Paths deleted since the running scan began, which may have listed them before.
     gone: Vec<String>,
+    /// Folders to scan again after the running scan, because it began before they changed.
+    recheck: Vec<String>,
+    /// The latest check of a path to scan.
+    probe: u64,
+    /// Changes whenever node ids get another meaning.
+    pub(crate) numbering: u64,
     bin: BinScan,
 }
 
@@ -188,6 +198,9 @@ impl Component for SpaceViewer {
             settle: None,
             pane_grab: None,
             gone: Vec::new(),
+            recheck: Vec::new(),
+            probe: 0,
+            numbering: 0,
             bin: BinScan::default(),
         };
         viewer.list_drives(context);
@@ -220,6 +233,18 @@ impl Component for SpaceViewer {
             Message::FolderChosen(Ok(None)) => {}
             Message::FolderChosen(Err(error)) => self.fail("The folder picker failed", error),
             Message::Scan(path) => self.scan_path(path, context),
+            Message::Probed(probe, _, Some(path)) if probe == self.probe => {
+                self.start(path, Target::Replace { restore: None }, context);
+            }
+            Message::Probed(probe, path, None) if probe == self.probe => {
+                self.fail(&format!("{path} could not be scanned"), NOT_A_FOLDER);
+            }
+            Message::Probed(..) => {}
+            Message::Within(numbering, message) => {
+                if numbering == self.numbering {
+                    self.update(*message, context);
+                }
+            }
             Message::Dropped(DroppedData::StorageItems(items)) => {
                 if let Some(item) = items.first() {
                     self.scan_path(item.path.to_string(), context);
@@ -243,7 +268,10 @@ impl Component for SpaceViewer {
                     self.show_view();
                 }
             }
-            Message::CancelScan => self.cancel_job(),
+            Message::CancelScan => {
+                self.cancel_job();
+                self.scan_changed(context);
+            }
             Message::Home => {
                 self.cancel_job();
                 self.close_document();
@@ -341,14 +369,11 @@ impl Component for SpaceViewer {
                     } else {
                         shell::Disposal::Recycle
                     };
-                    let result = shell::dispose(&doomed.path, how, owner);
-                    let gone = shell::is_missing(&doomed.path);
-                    Message::Disposed(doomed, result, gone)
+                    let disposed = shell::dispose(&doomed.path, how, owner);
+                    Message::Disposed(doomed, disposed)
                 });
             }
-            Message::Disposed(doomed, result, gone) => {
-                self.disposed(*doomed, result, gone, context);
-            }
+            Message::Disposed(doomed, disposed) => self.disposed(*doomed, disposed, context),
             Message::DismissNotice => self.notice = None,
             Message::NoticeAction => {
                 if let Some(NoticeAction::Elevate) =
@@ -385,14 +410,14 @@ impl Component for SpaceViewer {
                 if self.show_settings {
                     self.show_settings = false;
                 } else if self.replacing() {
-                    self.cancel_job();
+                    self.update(Message::CancelScan, context);
                 } else if !self.filter.is_empty() {
                     self.filter.clear();
                     self.filter_run += 1;
                     self.analyze(context);
                     self.map.focus();
                 } else if self.job.is_some() {
-                    self.cancel_job();
+                    self.update(Message::CancelScan, context);
                 } else {
                     self.select(None);
                 }
@@ -562,7 +587,32 @@ impl SpaceViewer {
 
     fn scan_path(&mut self, path: String, context: &ComponentContext<Self>) {
         self.show_settings = false;
-        self.start(path, Target::Replace { restore: None }, context);
+        self.probe += 1;
+        if self.job.is_none() {
+            return self.start(path, Target::Replace { restore: None }, context);
+        }
+        // A mistake must not cost a scan that may have taken long already.
+        let probe = self.probe;
+        context.spawn_background(move |_| {
+            let full = drives::normalize(&path);
+            Message::Probed(probe, path, full)
+        });
+    }
+
+    /// Scans a folder again that has changed during another scan.
+    fn scan_changed(&mut self, context: &ComponentContext<Self>) {
+        // Starting a scan clears what the user has yet to read.
+        let notice = self.notice.take();
+        while self.job.is_none()
+            && let Some(document) = &self.document
+            && let Some(path) = self.recheck.pop()
+        {
+            let node = read(&document.tree).find(&path);
+            if let Some(node) = node {
+                self.rescan(node, context);
+            }
+        }
+        self.notice = self.notice.take().or(notice);
     }
 
     fn rescan(&mut self, node: NodeId, context: &ComponentContext<Self>) {
@@ -618,8 +668,8 @@ impl SpaceViewer {
                         (path, result)
                     }
                     None => {
-                        let reason = "This is not a folder that can be opened.";
-                        (path, Err(ScanError::Root(std::io::Error::other(reason))))
+                        let error = std::io::Error::other(NOT_A_FOLDER);
+                        (path, Err(ScanError::Root(error)))
                     }
                 },
             };
@@ -633,6 +683,7 @@ impl SpaceViewer {
     }
 
     fn cancel_job(&mut self) {
+        self.probe += 1;
         self.gone.clear();
         if let Some(job) = self.job.take() {
             job.progress.cancel();
@@ -640,6 +691,11 @@ impl SpaceViewer {
     }
 
     fn scanned(&mut self, scanned: Scanned, context: &ComponentContext<Self>) {
+        self.take_in(scanned, context);
+        self.scan_changed(context);
+    }
+
+    fn take_in(&mut self, scanned: Scanned, context: &ComponentContext<Self>) {
         let Some(job) = self.job.take_if(|job| job.id == scanned.job) else {
             return;
         };
@@ -672,17 +728,15 @@ impl SpaceViewer {
         };
         match job.target {
             Target::Folder { document, node } => {
-                let Some(current) = self.document.as_mut().filter(|d| d.id == document) else {
+                let current = self.document.as_ref().filter(|d| d.id == document);
+                let Some(tree) = current.map(|document| Arc::clone(&document.tree)) else {
                     return;
                 };
-                {
-                    let mut tree = write(&current.tree);
-                    if tree.is_removed(node) {
-                        return;
-                    }
-                    tree.graft(node, &outcome.tree);
-                    forget(&mut tree);
+                if read(&tree).is_removed(node) {
+                    return;
                 }
+                self.graft(&mut write(&tree), node, &outcome.tree);
+                forget(&mut write(&tree));
                 self.edited(context);
             }
             Target::Replace { restore } => {
@@ -712,6 +766,7 @@ impl SpaceViewer {
                     });
                 }
                 self.map.set_tree(Some(Arc::clone(&document.tree)));
+                self.numbering += 1;
                 self.gist_of = None;
                 self.history = History::default();
                 self.selected = None;
@@ -729,8 +784,18 @@ impl SpaceViewer {
         }
     }
 
+    /// Replaces the contents of a folder, staying at the same places within.
+    fn graft(&mut self, tree: &mut Tree, folder: NodeId, contents: &Tree) {
+        let trail = self.history.trail(tree, folder, self.selected);
+        tree.graft(folder, contents);
+        self.history.follow(&trail, tree);
+        self.selected = self.selected.and_then(|node| trail.find(tree, node));
+    }
+
     fn close_document(&mut self) {
         self.document = None;
+        self.numbering += 1;
+        self.recheck.clear();
         self.map.set_tree(None);
         self.history = History::default();
         self.selected = None;
@@ -913,6 +978,7 @@ impl SpaceViewer {
     /// Follows the tree after it has renumbered its nodes.
     fn renumber(&mut self, remap: &Remap) {
         let list = |nodes: &[NodeId]| nodes.iter().filter_map(|&node| remap.get(node)).collect();
+        self.numbering += 1;
         self.history.remap(remap);
         self.selected = self.selected.and_then(|node| remap.get(node));
         self.hover = None;
@@ -1034,8 +1100,7 @@ impl SpaceViewer {
     fn disposed(
         &mut self,
         doomed: Doomed,
-        result: Result<shell::Disposed, String>,
-        gone: bool,
+        disposed: shell::Disposed,
         context: &ComponentContext<Self>,
     ) {
         self.busy = None;
@@ -1046,33 +1111,39 @@ impl SpaceViewer {
             .and_then(|document| read(&document.tree).find(&doomed.path));
         // The button that had it is gone along with the selection.
         self.map.focus();
-        let recycled = matches!(result, Ok(shell::Disposed::Done)) && !doomed.permanent;
-        if gone {
-            if self.job.is_some() {
-                self.gone.push(doomed.path);
-            }
-            if let (Some(node), Some(document)) = (node, &self.document) {
-                let whole_drive = document.volume.is_some();
-                write(&document.tree).remove(node);
-                self.edited(context);
-                // Recycled files still occupy the drive, so show where they went.
-                if recycled && whole_drive {
-                    self.scan_bin(context);
+        let gone = disposed.left == shell::Left::Nothing;
+        match disposed.left {
+            shell::Left::Nothing => {
+                if self.job.is_some() {
+                    self.gone.push(doomed.path);
+                }
+                if let (Some(node), Some(document)) = (node, &self.document) {
+                    let whole_drive = document.volume.is_some();
+                    write(&document.tree).remove(node);
+                    self.edited(context);
+                    // Recycled files still occupy the drive, so show where they went.
+                    if disposed.problem.is_none() && !doomed.permanent && whole_drive {
+                        self.scan_bin(context);
+                    }
                 }
             }
-        } else if let (Err(_), Some(node), Some(document)) = (&result, node, &self.document)
-            && read(&document.tree).is_dir(node)
-        {
-            // Part of the folder may be gone.
-            self.rescan(node, context);
+            shell::Left::Unsure => {
+                if let (Some(node), Some(document)) = (node, &self.document)
+                    && read(&document.tree).is_dir(node)
+                {
+                    self.recheck.push(doomed.path);
+                    self.scan_changed(context);
+                }
+            }
+            shell::Left::Everything => {}
         }
-        if let Err(error) = result {
+        if let Some(problem) = disposed.problem {
             let title = if gone {
                 format!("{} is gone", doomed.name)
             } else {
                 format!("{} was not deleted", doomed.name)
             };
-            self.fail(&title, error);
+            self.fail(&title, problem);
         }
     }
 
@@ -1115,13 +1186,10 @@ impl SpaceViewer {
             let remap = write(&tree).insert_folder(NodeId::ROOT, RECYCLE_BIN, attributes);
             self.renumber(&remap);
         }
-        {
-            let mut tree = write(&tree);
-            let Some(bin) = tree.find(&path) else {
-                return;
-            };
-            tree.graft(bin, &outcome.tree);
-        }
+        let Some(bin) = read(&tree).find(&path) else {
+            return;
+        };
+        self.graft(&mut write(&tree), bin, &outcome.tree);
         self.edited(context);
     }
 

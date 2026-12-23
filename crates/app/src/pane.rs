@@ -26,6 +26,8 @@ pub struct PaneInput {
     pub view: NodeId,
     /// Which filter `largest` belongs to; a new one starts at the top of the list.
     pub filter_run: u64,
+    /// Rows are known by their node ids, so none may outlive those.
+    pub numbering: u64,
     pub metric: SizeMetric,
     pub color_mode: ColorMode,
     pub dark: bool,
@@ -40,11 +42,13 @@ pub struct PaneInput {
 }
 
 impl PartialEq for PaneInput {
+    /// Leaves out `on_event`, which is always new but only depends on `numbering`.
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.tree, &other.tree)
             && self.revision == other.revision
             && self.view == other.view
             && self.filter_run == other.filter_run
+            && self.numbering == other.numbering
             && self.metric == other.metric
             && self.color_mode == other.color_mode
             && self.dark == other.dark
@@ -52,7 +56,6 @@ impl PartialEq for PaneInput {
             && self.filtered == other.filtered
             && self.analyzing == other.analyzing
             && self.selected == other.selected
-            && self.on_event == other.on_event
     }
 }
 
@@ -123,7 +126,13 @@ impl Component for Pane {
             keyed(
                 "list",
                 Grid::new().grid_row(1).keyed_children([keyed(
-                    format!("{}-{}-{}", input.tab.key(), input.view.0, input.filter_run),
+                    format!(
+                        "{}-{}-{}-{}",
+                        input.tab.key(),
+                        input.numbering,
+                        input.view.0,
+                        input.filter_run
+                    ),
                     body,
                 )]),
             ),

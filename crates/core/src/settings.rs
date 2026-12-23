@@ -112,6 +112,7 @@ impl Settings {
     /// window's own changes on top of theirs.
     pub fn rebase(&self, base: &Self, latest: &Self) -> Self {
         let mine = serde_json::to_value(self).expect("settings serialize");
+        let base_recent = &base.recent;
         let base = serde_json::to_value(base).expect("settings serialize");
         let mut merged = serde_json::to_value(latest).expect("settings serialize");
         for (key, value) in mine.as_object().expect("settings are an object") {
@@ -119,7 +120,25 @@ impl Settings {
                 merged[key] = value.clone();
             }
         }
-        serde_json::from_value(merged).expect("every field comes from valid settings")
+        let mut merged: Self =
+            serde_json::from_value(merged).expect("every field comes from valid settings");
+        merged.recent = latest.recent.clone();
+        // What was opened here since then stands ahead of what is left of the old list.
+        let opened = (0..=self.recent.len())
+            .find(|&count| {
+                let (new, old) = self.recent.split_at(count);
+                let is_new =
+                    |path: &&String| new.iter().any(|item| item.eq_ignore_ascii_case(path));
+                old.iter().eq(base_recent
+                    .iter()
+                    .filter(|path| !is_new(path))
+                    .take(old.len()))
+            })
+            .expect("matches when everything is new");
+        for path in self.recent[..opened].iter().rev() {
+            merged.remember(path);
+        }
+        merged
     }
 
     pub fn remember(&mut self, path: &str) {
@@ -171,6 +190,34 @@ mod tests {
         assert_eq!(merged.pane_width, 400.0);
         assert!(!merged.confirm_recycle);
         assert_eq!(base.rebase(&base, &latest), latest);
+    }
+
+    #[test]
+    fn keeps_folders_opened_in_other_windows() {
+        let recent = |paths: &[&str]| Settings {
+            recent: paths.iter().map(|&path| path.into()).collect(),
+            ..Settings::default()
+        };
+        let merge = |mine: &[&str], base: &[&str], latest: &[&str]| {
+            recent(mine).rebase(&recent(base), &recent(latest)).recent
+        };
+        assert_eq!(merge(&["E"], &[], &["D"]), ["E", "D"]);
+        assert_eq!(
+            merge(&["E", "A", "B"], &["A", "B"], &["D", "A", "B"]),
+            ["E", "D", "A", "B"]
+        );
+        assert_eq!(
+            merge(&["B", "A"], &["A", "B"], &["D", "A", "B"]),
+            ["B", "D", "A"]
+        );
+        assert_eq!(
+            merge(&["A", "E", "B"], &["A", "B"], &["D", "A", "B"]),
+            ["A", "E", "D", "B"]
+        );
+        assert_eq!(merge(&["A"], &["A"], &["D", "A"]), ["D", "A"]);
+        let many: Vec<_> = (0..20).map(|i| i.to_string()).collect();
+        let many: Vec<_> = many.iter().map(String::as_str).collect();
+        assert_eq!(merge(&many, &[], &["D"]).len(), Settings::MAX_RECENT);
     }
 
     #[test]

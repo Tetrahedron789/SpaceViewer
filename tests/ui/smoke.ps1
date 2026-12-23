@@ -315,6 +315,11 @@ try {
     Write-Host "      after $([int]$clock.Elapsed.TotalSeconds) s: $(Text 'status-item'); $(Text 'status-scan')"
     Start-Sleep -Seconds 2
     Shot 'drive'
+    Click (Find 'view-options')
+    Click (Wait-Until { $A::RootElement.FindFirst($Tree::Descendants, (Condition $A::NameProperty 'Kind of file')) })
+    Keys '{ESC}'
+    Start-Sleep -Milliseconds 500
+    Shot 'drive-by-kind'
     $map = Find 'treemap'
     $r = $map.Current.BoundingRectangle
     Mouse ($r.X + $r.Width * 0.3) ($r.Y + $r.Height * 0.3)

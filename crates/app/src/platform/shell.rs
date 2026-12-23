@@ -125,8 +125,11 @@ fn check_path(path: &str) -> Result<(), String> {
 /// rights of this process.
 pub fn open(path: &str) -> Result<(), String> {
     check_path(path)?;
-    let is_dir = || std::fs::metadata(verbatim(path)).is_ok_and(|data| data.is_dir());
-    if process::is_elevated() && !is_dir() {
+    if std::fs::metadata(verbatim(path)).is_ok_and(|data| data.is_dir()) {
+        // Without the separator, `setup` would start a `setup.exe` beside it.
+        let folder = format!("{}\\", path.trim_end_matches('\\'));
+        launch(&Launch::new(&folder)).map(drop)
+    } else if process::is_elevated() {
         open_from_desktop(path)
     } else {
         launch(&Launch::new(path)).map(drop)
@@ -302,11 +305,21 @@ pub enum Disposal {
     Permanent,
 }
 
+/// What became of an item that was to be deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disposed {
+    pub left: Left,
+    /// What to tell the user. Missing as well when they cancelled it themselves.
+    pub problem: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Disposed {
-    Done,
-    /// The user changed their mind, and nothing was deleted.
-    Cancelled,
+pub enum Left {
+    Nothing,
+    /// Parts of a folder may be gone.
+    Unsure,
+    /// It was not touched.
+    Everything,
 }
 
 const NOT_RECYCLABLE: &str =
@@ -318,14 +331,18 @@ const NOT_RECYCLABLE: &str =
 /// Windows asks, for example because it is too large for the Recycle Bin.
 ///
 /// Blocks until finished and shows progress and problems in windows owned by `owner`, so call
-/// it on a thread of its own. After an error, part of a folder may be gone.
-pub fn dispose(path: &str, how: Disposal, owner: isize) -> Result<Disposed, String> {
-    if let Some(reason) = protection(path) {
-        return Err(reason.into());
-    }
-    check_path(path)?;
-    if how == Disposal::Recycle && is_remote(path) {
-        return Err(NOT_RECYCLABLE.into());
+/// it on a thread of its own.
+pub fn dispose(path: &str, how: Disposal, owner: isize) -> Disposed {
+    let refusal = match protection(path) {
+        Some(reason) => Some(reason.into()),
+        None if how == Disposal::Recycle && is_remote(path) => Some(NOT_RECYCLABLE.into()),
+        None => check_path(path).err(),
+    };
+    if refusal.is_some() {
+        return Disposed {
+            left: Left::Everything,
+            problem: refusal,
+        };
     }
     let _apartment = Apartment::enter();
     let log = Arc::new(Mutex::new(Log::default()));
@@ -339,21 +356,25 @@ pub fn dispose(path: &str, how: Disposal, owner: isize) -> Result<Disposed, Stri
     // Whether the item is still there is the best evidence, unless its drive went away.
     let finished = failure.is_none() && !aborted;
     if is_missing(path) && (finished || is_parent_available(path)) {
-        return if log.nuked {
-            Err("Windows deleted it permanently instead of moving it to the Recycle Bin.".into())
-        } else {
-            Ok(Disposed::Done)
+        let nuked = "Windows deleted it permanently instead of moving it to the Recycle Bin.";
+        return Disposed {
+            left: Left::Nothing,
+            problem: log.nuked.then(|| nuked.into()),
         };
     }
     let failure = failure
         .filter(|&code| !is_cancellation(code))
         .map(describe_failure);
-    match failure {
-        Some(reason) if log.deleted > 0 => Err(format!("Only part of it was deleted. {reason}")),
-        Some(reason) => Err(reason),
-        None if log.deleted > 0 => Err("Only part of it was deleted.".into()),
-        None if aborted => Ok(Disposed::Cancelled),
-        None => Err("Windows did not delete it.".into()),
+    let problem = match failure {
+        Some(reason) if log.deleted > 0 => Some(format!("Only part of it was deleted. {reason}")),
+        Some(reason) => Some(reason),
+        None if log.deleted > 0 => Some("Only part of it was deleted.".into()),
+        None if aborted => None,
+        None => Some("Windows did not delete it.".into()),
+    };
+    Disposed {
+        left: Left::Unsure,
+        problem,
     }
 }
 
@@ -373,8 +394,7 @@ fn is_share(path: &str) -> bool {
         .is_some_and(|rest| !rest.starts_with(r"?\") && !rest.starts_with(r".\"))
 }
 
-/// Whether nothing is there any more.
-pub fn is_missing(path: &str) -> bool {
+fn is_missing(path: &str) -> bool {
     std::fs::symlink_metadata(verbatim(path))
         .is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }

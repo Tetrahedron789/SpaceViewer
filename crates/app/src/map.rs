@@ -420,17 +420,19 @@ impl State {
                 .selected
                 .and_then(|node| self.layout.nearest_cell(&tree, node));
             // Free space and collapsed items cannot be selected, only passed over.
+            let selectable = |index: usize| {
+                let kind = self.layout.cells.get(index).map(|cell| cell.kind);
+                matches!(kind, Some(Kind::Folder { .. } | Kind::File))
+            };
             let next = match current {
                 Some(index) => {
                     let mut next = self.layout.neighbor(index, direction)?;
-                    while self.cell_node(next).is_none() {
+                    while !selectable(next) {
                         next = self.layout.neighbor(next, direction)?;
                     }
                     next
                 }
-                None => {
-                    (0..self.layout.cells.len()).find(|&index| self.cell_node(index).is_some())?
-                }
+                None => (0..self.layout.cells.len()).find(|&index| selectable(index))?,
             };
             self.cell_node(next).map(MapEvent::Step)
         };

@@ -471,13 +471,19 @@ impl<'a> FolderLister<'a> {
     fn allocated(&mut self, name: impl Iterator<Item = u16>, item: &Item, cloud: bool) -> u64 {
         let reported = item.allocated.unwrap_or(0);
         let missing = reported == 0 && item.logical > 0 && !cloud;
-        // Files that Windows itself compressed look empty but have no attribute to show for it.
-        let suspicious = missing && self.source.ntfs && item.logical > MAX_RESIDENT;
+        // Listings give the original size of files that Windows itself compressed, and nothing to
+        // tell them by. Compression cannot save anything on smaller ones.
+        let suspicious = self.source.ntfs
+            && !self.source.remote
+            && !cloud
+            && item.logical > MAX_RESIDENT.max(self.source.cluster);
         if (suspicious || item.has(FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))
             && !item.has(FILE_ATTRIBUTE_RECALL_ON_OPEN)
             && let Some(actual) = self.compressed_size(name)
         {
-            return actual;
+            return actual
+                .checked_next_multiple_of(self.source.cluster)
+                .unwrap_or(actual);
         }
         if missing && (!self.source.ntfs || item.allocated.is_none()) {
             return item
@@ -843,7 +849,7 @@ mod tests {
             .descendants(folder)
             .map(|id| (whole.path(id), id))
             .collect();
-        let (mut compared, mut wrong, mut hidden) = (0, 0, 0);
+        let (mut compared, mut wrong) = (0, 0);
         for id in part.descendants(NodeId::ROOT) {
             let path = part.path(id);
             let Some(&twin) = twins.get(&path) else {
@@ -856,26 +862,22 @@ mod tests {
                 continue;
             }
             compared += 1;
-            let read = whole.size(twin, SizeMetric::Allocated);
-            let same = part.size(id, SizeMetric::Logical) == whole.size(twin, SizeMetric::Logical);
-            if same && part.size(id, SizeMetric::Allocated) == read {
-                continue;
-            }
-            // Listings do not tell that Windows compressed a file, but asking about it does.
-            let mut high = 0;
-            // SAFETY: The path is a valid string, and the result outlives the call.
-            let low = unsafe { GetCompressedFileSizeW(&HSTRING::from(&path), Some(&mut high)) };
-            let actual = u64::from(high) << 32 | u64::from(low);
-            if same && actual.next_multiple_of(4096) == read.next_multiple_of(4096) {
-                hidden += 1;
-            } else {
+            let sizes = |tree: &Tree, id| {
+                let logical = tree.size(id, SizeMetric::Logical);
+                (logical, tree.size(id, SizeMetric::Allocated))
+            };
+            let (listed, recorded) = (sizes(&part, id), sizes(&whole, twin));
+            // The smallest files fit into the file table and take up nothing beside it, but
+            // listings give their length.
+            let resident = recorded.1 == 0 && listed.1 <= 4096;
+            if listed != recorded && !(resident && listed.0 == recorded.0) {
                 wrong += 1;
                 if wrong <= 20 {
-                    println!("  {path}: {read} bytes by file table, {actual} by Windows");
+                    println!("  {path}: {listed:?} by folder, {recorded:?} by file table");
                 }
             }
         }
-        println!("{compared} compared, {hidden} secretly compressed, {wrong} wrong");
+        println!("{compared} compared, {wrong} wrong");
         assert!(compared > 1000);
         assert!(wrong * 100 <= compared);
     }
