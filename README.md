@@ -66,7 +66,8 @@ Windows can only load the interface from there. This takes a few seconds and abo
 no room, it uses a folder `SpaceViewer files` beside itself. To remove SpaceViewer, delete the file and
 that folder.
 
-Windows 10 version 1809 or later is required. Nothing else needs to be installed.
+Windows 10 version 1809, Windows Server 2019 (with the desktop) or later is required. Nothing else needs to
+be installed.
 
 > [!NOTE]
 > The files are not code-signed, so Windows SmartScreen may warn you on the first start. Choose
@@ -171,6 +172,7 @@ cargo test --workspace --all-features
 | `crates/portable` | The portable version: holds the packed application, unpacks it and starts it. |
 | `packaging` | `package.ps1` builds the portable file and the installer, using [Inno Setup 6](https://jrsoftware.org/isinfo.php). |
 | `tests/ui` | `smoke.ps1` drives the built application. It takes over mouse and keyboard while it runs. |
+| `tests/server-2019` | Installs Windows Server 2019 in a virtual machine and runs the same test there. |
 
 The interface uses `windows-reactor` from a fixed commit of Microsoft's
 [windows-rs](https://github.com/microsoft/windows-rs), because the published version lacks features

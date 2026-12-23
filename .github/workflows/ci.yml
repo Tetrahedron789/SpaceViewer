@@ -31,9 +31,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --all-features --locked -- --nocapture
 
+  # Windows Server 2022 stands for the older versions of Windows, which lack functions of Windows 11.
   app:
-    runs-on: windows-2025
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -47,7 +52,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: shots
+          name: shots-${{ matrix.os }}
           path: shots
           if-no-files-found: ignore
 
@@ -81,23 +86,52 @@ jobs:
           path: dist
           compression-level: 0
 
-  arm64:
+  install:
     needs: package
-    runs-on: windows-11-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-11-arm, arch: arm64 }
+          - { os: windows-2022, arch: x64 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: SpaceViewer-arm64
+          name: SpaceViewer-${{ matrix.arch }}
           path: dist
       - name: Install and remove
         shell: powershell
         run: packaging/verify.ps1
 
+  # The oldest supported Windows is not offered as a runner, so it is installed in a virtual machine.
+  server-2019:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: SpaceViewer-x64
+          path: dist
+      - name: Install Windows Server 2019 and drive the application
+        run: tests/server-2019/run.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: shots-server-2019
+          path: results
+          if-no-files-found: ignore
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, app, package, arm64]
+    needs: [check, app, package, install]
     runs-on: ubuntu-latest
     permissions:
       contents: write

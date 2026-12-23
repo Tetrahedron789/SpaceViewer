@@ -18,7 +18,9 @@ use windows::Win32::Storage::EnhancedStorage::{
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -46,6 +48,26 @@ pub fn adopt_portable() {
             let _ = PORTABLE.set(path);
         }
     }
+}
+
+/// Loads the library through which the interface finds its parts on Windows 10 before version 1903
+/// and on Windows Server 2019. Newer versions of Windows read the manifest themselves.
+///
+/// Call this before anything of the interface is used.
+pub fn load_runtime() -> Result<()> {
+    let path = std::env::current_exe()?.with_file_name("Microsoft.WindowsAppRuntime.dll");
+    // Builds without the packaged runtime have no such file; the interface library reports that.
+    if path.is_file() {
+        // SAFETY: The path is complete, and the library stays loaded until the process ends.
+        unsafe {
+            LoadLibraryExW(
+                &HSTRING::from(path.as_path()),
+                None,
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )?
+        };
+    }
+    Ok(())
 }
 
 /// The single file that the user keeps, if this program came out of one.
