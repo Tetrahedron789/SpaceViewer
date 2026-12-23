@@ -14,35 +14,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
+  check:
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Build
         if: ${{ !cancelled() }}
-        run: cargo build --release --locked
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
         if: ${{ !cancelled() }}
-        run: cargo test --release --workspace --all-features --locked -- --nocapture
+        run: cargo test --workspace --all-features --locked -- --nocapture
+
+  app:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --locked
       - name: Drive the application
-        if: ${{ !cancelled() }}
         shell: powershell
         run: tests/ui/smoke.ps1 -Exe target/release/spaceviewer.exe -Out shots
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: shots
           path: shots
           if-no-files-found: ignore
 
   package:
-    needs: windows
+    needs: [check, app]
     runs-on: windows-2025
     timeout-minutes: 40
     strategy:

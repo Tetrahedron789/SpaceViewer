@@ -464,7 +464,7 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
-    use std::path::{MAIN_SEPARATOR, PathBuf};
+    use std::path::MAIN_SEPARATOR;
     use std::time::{Duration, Instant};
 
     const DIR: u16 = flags::DIR;
@@ -747,8 +747,10 @@ mod tests {
     }
 
     /// A folder below the system's temporary directory, removed at the end.
-    struct Temp(PathBuf);
+    #[cfg(unix)]
+    struct Temp(std::path::PathBuf);
 
+    #[cfg(unix)]
     impl Temp {
         fn new(name: &str) -> Self {
             let path =
@@ -759,6 +761,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
