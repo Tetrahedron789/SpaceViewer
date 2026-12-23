@@ -394,6 +394,7 @@ fn details(input: &PaneInput) -> Option<View> {
         Border::new()
             .grid_row(2)
             .automation_id("details")
+            .automation_name("Details")
             .border_brush(ThemeBrush::CardStroke)
             .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
             .padding(14.0)

@@ -78,7 +78,8 @@ Once a day, SpaceViewer looks for a new version and shows a notice when there is
 downloads the installer, compares it with the checksum in the release, installs it and opens
 SpaceViewer again; the portable version replaces its own file. Nothing is downloaded or installed until
 you press it, and until then, SpaceViewer looks again at every start. If it was installed for everyone
-on the PC, Windows asks for an administrator's approval; if that is declined, nothing changes.
+on the PC, Windows asks for an administrator's approval; if that is declined, SpaceViewer stays closed and
+keeps its old version.
 
 Under **Settings**, you can turn the daily check off or check right away. Versions before 1.1.0 cannot
 update themselves; install the latest version over them once.

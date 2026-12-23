@@ -386,7 +386,6 @@ impl Component for SpaceViewer {
                 {
                     self.dispose(doomed, context);
                 }
-                self.finish_update(context);
             }
             Message::Copy(path, owner) => {
                 if let Err(error) = shell::copy_text(&path, owner) {
@@ -407,11 +406,9 @@ impl Component for SpaceViewer {
             }
             Message::Disposed(doomed, disposed) => {
                 self.disposed(*doomed, disposed, context);
-                self.finish_update(context);
             }
             Message::DismissNotice => {
                 self.notice = None;
-                self.finish_update(context);
             }
             Message::NoticeAction => {
                 if let Some(NoticeAction::Elevate) =
@@ -442,7 +439,6 @@ impl Component for SpaceViewer {
                     Ok(path) => self.inform("Export finished", path),
                     Err(error) => self.fail("The export failed", error),
                 }
-                self.finish_update(context);
             }
             Message::ToggleSettings => self.show_settings = !self.show_settings,
             Message::Escape => {
@@ -528,9 +524,9 @@ impl Component for SpaceViewer {
             }
             Message::CheckUpdates => self.check_updates(true, true, context),
             Message::UpdatesChecked(asked, result) => {
-                // Until an update is installed, every start offers it again.
-                if matches!(result, Ok(None)) {
-                    self.settings.last_check = process::now();
+                if let Ok(found) = &result {
+                    // Until an update is installed, every start offers it again.
+                    self.settings.last_check = if found.is_some() { 0 } else { process::now() };
                     self.save_soon(context);
                 }
                 self.update_dismissed = false;
@@ -556,7 +552,6 @@ impl Component for SpaceViewer {
             Message::InstallUpdate => self.install_update(context),
             Message::UpdateDownloaded(Ok(installer)) => {
                 self.installer = Some(*installer);
-                self.finish_update(context);
             }
             Message::UpdateDownloaded(Err(error)) => self.update_failed(error),
             Message::TogglePane => {
@@ -584,6 +579,7 @@ impl Component for SpaceViewer {
                 }
             }
         }
+        self.finish_update(context);
     }
 
     fn view(&self, _: &Launch, context: &mut ViewContext<Self>) -> View {

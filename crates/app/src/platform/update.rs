@@ -192,27 +192,19 @@ fn download_to(folder: &Path, setup: &Setup) -> Result<Installer, String> {
         ));
     }
     let path = folder.join(&setup.file);
-    let store = || -> io::Result<(PathBuf, File, Vec<u8>)> {
-        std::fs::create_dir_all(folder)?;
-        std::fs::write(&path, &response.body)?;
-        // What counts is what is in the file from the moment that it can no longer change.
-        let (path, mut file) = lock(&path)?;
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents)?;
-        Ok((path, file, contents))
-    };
-    let (path, file, contents) = store().map_err(|error| describe_io(&error))?;
-    if sha256(&contents) != Some(setup.digest) {
-        drop(file);
+    std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::write(&path, &response.body))
+        .map_err(|error| describe_io(&error))?;
+    let checked = lock(&path, &setup.digest);
+    if checked.is_err() {
         let _ = std::fs::remove_file(&path);
-        return Err("The download is damaged. Please try again.".into());
     }
-    let (path, file) = match &setup.kind {
-        Kind::Portable(program) => {
+    let (path, file) = match (checked?, &setup.kind) {
+        ((path, _file), Kind::Portable(program)) => {
             replace(program, &path).map_err(|error| describe_io(&error))?;
-            lock(program).map_err(|error| describe_io(&error))?
+            lock(program, &setup.digest)?
         }
-        _ => (path, file),
+        (checked, _) => checked,
     };
     Ok(Installer {
         path,
@@ -225,24 +217,39 @@ fn download_to(folder: &Path, setup: &Setup) -> Result<Installer, String> {
     })
 }
 
-/// Opens a file such that it cannot change until it is closed.
+/// Opens a file such that it cannot change until it is closed, and makes sure that it is the
+/// expected one from then on.
 ///
 /// Also returns where it really is. That path leads to the same file until then, while a link on
 /// the way there could be changed to lead to another.
-fn lock(path: &Path) -> io::Result<(PathBuf, File)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ.0)
-        .open(path)?;
+fn lock(path: &Path, digest: &[u8; 32]) -> Result<(PathBuf, File), String> {
+    let open = || -> io::Result<(File, Vec<u8>)> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        Ok((file, contents))
+    };
+    let (file, contents) = open().map_err(|error| describe_io(&error))?;
+    if sha256(&contents).as_ref() != Some(digest) {
+        return Err("The download is damaged. Please try again.".into());
+    }
     let mut real = vec![0; 1 << 15];
     // SAFETY: The handle is open, and the buffer is passed with its length.
     let length = unsafe {
         GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut real, VOLUME_NAME_DOS)
     };
-    if length == 0 || length as usize >= real.len() {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((super::plain(&super::from_wide(&real)).into(), file))
+    let real = if (1..real.len()).contains(&(length as usize)) {
+        super::plain(&super::from_wide(&real)).into()
+    } else if process::is_elevated() {
+        return Err(describe_io(&io::Error::last_os_error()));
+    } else {
+        // Some virtual drives have no such path. Without special rights, nothing is at stake.
+        path.to_owned()
+    };
+    Ok((real, file))
 }
 
 /// Puts a copy of `new` in the place of `program`, which is one or the other at any time.
@@ -414,10 +421,11 @@ mod tests {
         drop(installer);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
         // Something that cannot be replaced stays as it is.
-        let locked = lock(&program).unwrap();
+        let locked = lock(&program, &sha256(b"new").unwrap()).unwrap();
         assert!(replace(&program, &folder.join("missing")).is_err());
         assert!(replace(&program, &program).is_err());
         drop(locked);
+        assert!(lock(&program, &[0; 32]).is_err());
         assert_eq!(std::fs::read(&program).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
         std::fs::remove_dir_all(&folder).unwrap();

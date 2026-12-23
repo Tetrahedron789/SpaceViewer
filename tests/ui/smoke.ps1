@@ -285,8 +285,8 @@ try {
     Click (Wait-Until { 0..8 | ForEach-Object { Find "row-$_" 1 } | Where-Object { $_.Current.Name -like 'Documents*' } | Select-Object -First 1 })
     Click (Wait-Until { 0..8 | ForEach-Object { Find "row-$_" 1 } | Where-Object { $_.Current.Name -like 'Documents*' } | Select-Object -First 1 })
     Click (Wait-Until { 0..8 | ForEach-Object { Find "row-$_" 1 } | Where-Object { $_.Current.Name -like 'Notes.txt*' } | Select-Object -First 1 })
-    $pane = (Find 'details').Current.BoundingRectangle
-    Check 'both ways to delete fit into the side pane' ((Find 'detail-delete').Current.BoundingRectangle.Right -le $pane.Right)
+    $pane = Find 'details'
+    Check 'both ways to delete fit into the side pane' ($pane -and (Find 'detail-delete').Current.BoundingRectangle.Right -lt $pane.Current.BoundingRectangle.Right)
     foreach ($button in 'CloseButton', 'PrimaryButton') {
         Click (Find 'detail-delete')
         Start-Sleep -Milliseconds 700

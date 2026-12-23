@@ -172,7 +172,7 @@ mod tests {
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
 
         // A folder that did not exist before is not left half full.
-        let broken = Payload::read(&data[..data.len() - 100]).unwrap();
+        let broken = Payload::read(&data[..data.len() - 5]).unwrap();
         assert!(broken.unpack(&root.join("3")).is_err());
         assert!(!root.join("3").exists());
 
