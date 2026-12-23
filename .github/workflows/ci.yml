@@ -81,6 +81,21 @@ jobs:
           path: dist
           compression-level: 0
 
+  bench:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: [4, 8, 16]
+        round: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env:
+          BENCH_THREADS: ${{ matrix.threads }}
+        run: cargo test --release -p spaceviewer --locked speed -- --ignored --nocapture
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [check, app, package]
