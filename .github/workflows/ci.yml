@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --all-features --locked -- --nocapture
+
+  app:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --locked
+      - name: Drive the application
+        shell: powershell
+        run: tests/ui/smoke.ps1 -Exe target/release/spaceviewer.exe -Out shots
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: shots
+          path: shots
+          if-no-files-found: ignore
+
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-pc-windows-msvc
+        if: matrix.arch == 'arm64'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+      - name: Package
+        shell: pwsh
+        run: packaging/package.ps1 -Arch ${{ matrix.arch }}
+      - name: Install and remove
+        if: matrix.arch == 'x64'
+        shell: powershell
+        run: packaging/verify.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpaceViewer-${{ matrix.arch }}
+          path: dist
+          compression-level: 0
+
+  arm64:
+    needs: package
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: SpaceViewer-arm64
+          path: dist
+      - name: Install and remove
+        shell: powershell
+        run: packaging/verify.ps1
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, app, package, arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SpaceViewer-*
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum SpaceViewer-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      # The release exists already when its tag was made on the releases page.
+      - run: |
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --title "SpaceViewer ${TAG#v}" --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
+          gh release upload "$TAG" dist/* --clobber
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
