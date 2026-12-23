@@ -31,9 +31,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --all-features --locked -- --nocapture
 
+  # Windows Server 2022 stands for the older versions of Windows, which lack functions of Windows 11.
   app:
-    runs-on: windows-2025
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -47,7 +52,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: shots
+          name: shots-${{ matrix.os }}
           path: shots
           if-no-files-found: ignore
 
@@ -81,15 +86,21 @@ jobs:
           path: dist
           compression-level: 0
 
-  arm64:
+  install:
     needs: package
-    runs-on: windows-11-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-11-arm, arch: arm64 }
+          - { os: windows-2022, arch: x64 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: SpaceViewer-arm64
+          name: SpaceViewer-${{ matrix.arch }}
           path: dist
       - name: Install and remove
         shell: powershell
@@ -97,7 +108,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, app, package, arm64]
+    needs: [check, app, package, install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
