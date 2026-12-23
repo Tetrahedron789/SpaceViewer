@@ -1,0 +1,10 @@
+[package]
+name = "spaceviewer"
+version = "0.1.0"
+edition = "2024"
+[target.'cfg(windows)'.dependencies]
+windows-reactor = "0.101"
+windows-canvas = { version = "0.101", features = ["reactor"] }
+windows-text = "0.101"
+[build-dependencies]
+windows-reactor-setup = "0.101"

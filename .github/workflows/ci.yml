@@ -1,0 +1,25 @@
+name: CI
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - shell: pwsh
+        run: |
+          $p = Start-Process target/release/spaceviewer.exe -PassThru
+          Start-Sleep 12
+          "exited: $($p.HasExited) code: $($p.ExitCode) title: $((Get-Process -Id $p.Id).MainWindowTitle)"
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object Drawing.Bitmap $b.Width,$b.Height
+          [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0,0,0,0,$bmp.Size)
+          $bmp.Save("$pwd/shot.png")
+          "$($b.Width)x$($b.Height)"
+          (Get-ChildItem target/release -Recurse -File | ? FullName -notmatch 'deps|build|incremental|fingerprint' | Measure-Object Length -Sum).Sum/1MB
+          Get-ChildItem target/release | Format-Table Name,Length
+      - uses: actions/upload-artifact@v4
+        with: { name: shots, path: shot.png }
